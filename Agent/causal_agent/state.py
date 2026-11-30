@@ -73,6 +73,7 @@ class CausalAgentState(TypedDict):
     dataset_validation_status: NotRequired[str]
     dataset_validation_report: NotRequired[dict[str, Any]]
     data_processing_run_id: NotRequired[str]
+    clarification_restart: NotRequired[bool]
     data_processing_candidate_id: NotRequired[int]
     data_processing_candidate_revision: NotRequired[int]
     data_processing_retry_count: NotRequired[int]
@@ -118,6 +119,7 @@ class CausalAgentState(TypedDict):
     web_search_result: Optional[dict]
 
     preprocess_summary: Optional[str]
+    preprocess_version_id: NotRequired[int | None]
     postprocess_result: Optional[dict]
 
     chart_assets: NotRequired[Optional[dict]]

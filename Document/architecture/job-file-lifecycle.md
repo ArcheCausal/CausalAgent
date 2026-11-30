@@ -103,21 +103,32 @@ thread_id = analysis_jobs.job_id
 checkpoint_ns = ""
 ```
 
-业务 `session_id` 仍然是 MySQL `sessions.id`，不是 checkpoint thread。新 Job 从同一 Session 的 MySQL 聊天历史加载有界初始窗口；同一 Job 的 resume 和 stale recovery 才继续原 checkpoint。旧的 session-thread checkpoint 不迁移、不读取、不清理。管理员 checkpoint 摘要必须使用 `metadata.job_id` 精确关联，缺少该字段的记录不能按时间猜测归属。
+业务 `session_id` 使用 MySQL `sessions.id`。普通新 Job 从同一 Session 的当前聊天历史加载有界初始窗口。同一 Job 的 resume 和 stale recovery 接续该 Job 的 checkpoint。历史补充回答由用户确认后启动新 Job 按保留前缀重新分析。旧的 session-thread checkpoint 不迁移、不读取、不清理。管理员 checkpoint 摘要使用 `metadata.job_id` 精确关联。
 
 Deep Agent 的 checkpoint 与长期记忆共用 PostgreSQL 实例但不是同一类数据：父图以
 `thread_id=job_id` 保存外层 Job State；Deep Agent 子图以
 `thread_id=deep-agent:<uuid5(job_id)>` 保存内部 messages、工具状态和短期 raw 文件。
 数据处理子图也使用 `thread_id=job_id`，以
 `data_processing_v1:<run_hash>` namespace 隔离冻结输入；同一 Job 内参数修订不改变处理 namespace；同一 Job 的 checkpoint 清理会删除该 thread 的全部 namespace。
-父图传入的 namespace 配置是 `deep_agent_v1`，当前独立调用实际保存在根 namespace（空字符串）；
-读取应以实际持久化位置为准，正式中断恢复和故障接管的验证边界见
+Deep Agent 独立调用在该 thread 的空根 namespace 读写。正式中断恢复和故障接管的验证边界见
 [`agent-runtime.md`](agent-runtime.md#父图子图与持久化)。`AsyncPostgresStore` 另以
 `("causalagent", "memory", str(user_id))` namespace 保存 `/memories/preferences.md`
 和 `/memories/research_background.md`。worker 首次使用某个用户 namespace 时只做
 create-if-absent 初始化，不覆盖已有内容；运行时对象与 MCP session 不会写入 Store。
-子图 checkpoint 只保存由 Job、attempt、lease 和输入身份计算出的不可逆
-`execution_scope` 摘要，不保存 execution guard、executor、数据库连接或签名材料。
+
+## 会话编辑、上下文与预处理产物
+
+编辑事务先锁定活动 Job，再锁定 Session，在主库核对归属、版本、输入来源、快照和幂等键。在同一事务内取消活动 Job，从目标消息起标记旧后缀，恢复编辑点的上下文，并写入替换消息、冻结账本和排队中的新 Job。运行中的旧 Job 保留 `canceled/draining` 执行占用；Worker 只在同一会话的旧占用释放后领取排队任务。连续编辑可以更换排队中的任务，不能绕过旧占用。排队或等待输入的 Job 取消后立即交接。返回的版本来自替换消息写入后的输入账本，包含同一次事务内取消消息造成的版本更新。
+
+普通历史、模型历史和执行阶段按当前可见消息投影。旧 Job 的公开 SSE 最多回放到仍可见的最后一个助手边界；已完成任务的状态、报告、附件、事件和 checkpoint 随原记录保留。编辑不登记 checkpoint 清理，也不切回旧报告。新 Job 失败时，保留新对话和失败状态。
+
+普通消息走现有意图路由。历史澄清答复通过输入账本的 `question_id` 关联仍可见的同 Job 中断问题，把原需求、有效前序问答、原问题和本次答复作为新 Job 的数据处理输入。选项按钮的选择可保留为前序答复；方案确认回执不传给新 Job。新 Job 使用自己的 checkpoint 和方案确认；原 Job 的当前待处理问题仍通过 `/resume` 恢复。
+
+各输入阶段保存提交前的分析上下文版本和文件快照。回溯时从版本恢复 Session 活动指针、可见上下文索引、参数、算法摘要、证据和报告引用。事务保留被替换分支的上下文版本供审计。历史输入缺少快照时保守地从消息前缀重新构造输入，并归档无法确证属于截断点的上下文。能够验证的原文件身份按当前文件归属和原对象哈希重新冻结。
+
+当前 CSV 预处理生成数据摘要和图表。持久化输出按 Job、输入阶段及 LangGraph 节点调用 ID 保存为编号版本，登记源文件哈希、处理配方及同源父版本。重试使用同一个版本，独立运行写入不同版本。Worker 凭租约提交产物，成功终态才更新当前上下文的产物引用。截断切换引用，旧产物、文件访问审计和已外发工具副作用继续按原生命周期管理。
+
+## 跨库清理
 
 删除 Session 或用户时，MySQL 事务先锁定并删除业务数据，同时为相关 Job 写入
 `checkpoint_cleanup_outbox`；物理删除用户时还会为同一 `user_id` 登记一条

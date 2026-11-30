@@ -414,6 +414,8 @@ async def data_processing_parent_node(
     await context.check_after_call()
     initial_source = inputs[0]
     goal = initial_source["text"]
+    if state.get("clarification_restart"):
+        goal = "根据原需求和澄清问答重新准备数据；本次答复覆盖冲突的早期要求，处理方案需要重新确认。\n" + goal
     specs = _specification_briefs(registry)
     context_brief = {key: (state.get("analysis_context") or {}).get(key)
                      for key in ("target", "treatment", "analysis_question", "summary")}
