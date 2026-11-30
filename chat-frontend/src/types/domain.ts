@@ -124,6 +124,9 @@ export interface ExecutionPhase {
 
 export interface ChatMessage {
   localId: string
+  messageId?: number
+  checkpointId?: string
+  editable?: boolean
   sender: 'user' | 'ai'
   text: MessageText
   analysisJobId?: string

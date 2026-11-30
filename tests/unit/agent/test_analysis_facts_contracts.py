@@ -10,8 +10,8 @@ from Agent.deep_agent_tools.models import AlgorithmResult, AlgorithmResultProven
 from Agent.deep_agent_tools.normalization import RunnerContractError, runner_method_metadata
 
 
-@pytest.mark.parametrize("spec", DEFAULT_ALGORITHM_SPECS)
-def test_method_snapshot_survives_result_state_and_context_projection(spec):
+@pytest.mark.parametrize("spec", [spec for spec in DEFAULT_ALGORITHM_SPECS if spec.discovery_goal == "static"])
+def test_static_method_snapshot_survives_result_state_and_context_projection(spec):
     metadata = runner_method_metadata(
         {"runner_version": "contract-input-v1",
          "implementation": {"package": "contract-input", "version": "1",

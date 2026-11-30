@@ -622,11 +622,13 @@ class FinalizationGate:
         for assessment in normalized_decision.result_assessments:
             result = eligible[assessment.result_ref]
             if result.status == "valid" and result.result_ref not in valid_refs and assessment.disposition != "discarded":
-                rule = (
-                    "time_series_result_invalid" if result.result_ref in time_series_attempt_refs
-                    else "primary_graph_invalid"
+                if result.result_ref in time_series_attempt_refs:
+                    raise StructuredResponseError(
+                        "time-series result violates the method contract", rule="time_series_result_invalid",
+                    )
+                raise StructuredResponseError(
+                    "graph structure violates the method contract", rule="primary_graph_invalid",
                 )
-                raise StructuredResponseError("result violates the method contract", rule=rule)
             if (
                 result.status not in {"valid", "not_applicable", "skipped"}
                 and assessment.disposition != "discarded"

@@ -62,6 +62,21 @@ def _verified_time_series(report: Any, metadata: dict[str, Any], source_hash: st
     return expected
 
 
+def _research_input_text(row: dict[str, Any]) -> str:
+    text = str(row["input_text"])
+    context = row.get("research_edit_context")
+    if context is None:
+        return text
+    if isinstance(context, (str, bytes, bytearray)):
+        context = json.loads(context)
+    return json.dumps({
+        "原研究需求": context["request"],
+        "仍有效的前序问答": context["prior_answers"],
+        "本次澄清问题": context["question"],
+        "本次新答复": text,
+    }, ensure_ascii=False)
+
+
 def _verify_parameter_sources(
     cursor: Any, job_id: str, changes: list[dict[str, Any]], *, include_initial: bool = False,
 ) -> str:
@@ -81,13 +96,13 @@ def _verify_parameter_sources(
         seen_sources.add(int(row["input_id"]))
     if include_initial:
         cursor.execute(
-            "SELECT input_text FROM analysis_job_inputs WHERE job_id = %s AND input_type = 'initial' "
+            "SELECT input_text, research_edit_context FROM analysis_job_inputs WHERE job_id = %s AND input_type = 'initial' "
             "ORDER BY sequence LIMIT 1", (job_id,),
         )
         initial = cursor.fetchone()
         if not initial:
             raise DatasetPersistenceError("parameter evidence has no initial Job input")
-        evidence.insert(0, str(initial["input_text"]))
+        evidence.insert(0, _research_input_text(initial))
     return "\n".join(evidence)
 
 
@@ -100,12 +115,12 @@ def read_research_inputs(identity: Any) -> list[dict[str, Any]]:
             job_id, _worker, _attempt, _epoch, _user, source_hash = _identity_values(identity)
             _lock_current_job(cursor, identity, source_hash)
             cursor.execute(
-                "SELECT input_id, input_type, input_text FROM analysis_job_inputs "
+                "SELECT input_id, input_type, input_text, research_edit_context FROM analysis_job_inputs "
                 "WHERE job_id = %s AND input_type IN ('initial', 'resume') ORDER BY sequence",
                 (job_id,),
             )
             result = [{"source_input_id": int(row["input_id"]), "input_type": row["input_type"],
-                       "text": row["input_text"]} for row in cursor.fetchall()]
+                       "text": _research_input_text(row)} for row in cursor.fetchall()]
             if not result or result[0]["input_type"] != "initial":
                 raise DatasetPersistenceError("research specification requires the initial Job input")
             connection.commit()

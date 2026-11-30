@@ -32,7 +32,7 @@ from Agent.deep_agent.state import to_deep_agent_input
 from Agent.deep_agent_tools.algorithm_specs import get_algorithm_spec
 from Agent.deep_agent_tools.identity import build_invocation_id
 from Agent.deep_agent_tools.models import (
-    AlgorithmExecutionCommand, FinalAnalysisDecision, build_raw_result_metadata, canonical_json_bytes,
+    AlgorithmExecutionCommand, AlgorithmResult, FinalAnalysisDecision, build_raw_result_metadata, canonical_json_bytes,
 )
 from Agent.deep_agent_tools.normalization import result_from_runner_payload
 from Agent.deep_agent_tools.runtime_updates import (
@@ -178,6 +178,7 @@ def test_run_preserves_distinct_lags_and_self_links_through_report_regeneration(
     result, record = _execute(identity, "causal.pcmci_plus", csv, TIME_SERIES_PARAMS, {"time_series": axis}, raw_dir=tmp_path)
     assert result.status == "valid"
     assert result.standardized_graph is None
+    result = AlgorithmResult.model_validate_json(result.model_dump_json())
     assert {(r.source, r.target, r.lag_steps) for r in result.time_series.relations} >= {
         ("X|sensor", "X|sensor", 1), ("X|sensor", "Y", 1), ("X|sensor", "Y", 3),
     }
@@ -185,7 +186,11 @@ def test_run_preserves_distinct_lags_and_self_links_through_report_regeneration(
     restored = _regeneration(state)
     facts = build_report_analysis_context(state)
     assert build_report_analysis_context(restored) == facts
-    stored = report_primary_result(facts)["time_series"]
+    primary = report_primary_result(facts)
+    spec = get_algorithm_spec(result.capability_id)
+    assert primary["method"] == spec.method_definition().model_dump(mode="json")
+    assert primary["implementation"] == result.implementation.model_dump(mode="json")
+    stored = primary["time_series"]
     assert all(isinstance(row["p_value"], str) and isinstance(row["value"], str) for row in stored["relations"])
     assert TimeSeriesResult.model_validate(stored) == result.time_series
     assert facts["results"][0]["raw_result"]["sha256"] == result.raw_result_sha256

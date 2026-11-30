@@ -37,7 +37,7 @@ def state_with_selection():
         confidence_basis=["尚未验证方向"], conflict_status="unresolved",
         conflicts=[{"conflict_id": "view-difference", "result_refs": [first.result_ref, second.result_ref], "summary": "输入行数不同"}])
     return {"analysis_context": {"analysis_context_id": "ctx"},
-        "analysis_parameters": {"columns": ["A", "B"], "n_rows": 100, "n_cols": 2, "effect_request": None,
+        "analysis_parameters": {"effect_request": None, "columns": ["A", "B"], "n_rows": 100, "n_cols": 2,
             "column_profiles": {"A": {"storage_type": "int64", "value_counts": {"CSV-must-be-excluded": 1},
                 "measurement_semantics": {"kind": "unknown", "source": "csv_inference", "status": "uncertain"}}}},
         "deep_agent_algorithm_results": {first.result_ref: first, second.result_ref: second},

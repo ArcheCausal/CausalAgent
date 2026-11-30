@@ -124,6 +124,16 @@ docker compose -f docker-compose.prod.yml config --quiet
 
 四个前端 dist 缺失需分别验证稳定的 503、对应的 `*_frontend_missing` 错误码和 request ID；`/chat-next`、`/rag_eval` 和 `/static/rag_eval_app/...` 应返回 404，三套 Compose 文件中不得再出现 `CHAT_FRONTEND_ENTRY`。
 
+### 编辑重发的真实验收
+
+隔离 MySQL 完成迁移后，在没有 Worker 自动领取的全新 `causalagent_edit*` 临时库执行 `python -m tests.e2e.chat.verify_edit_fencing`。测试通过 Flask 和实际 Job 服务覆盖 CSRF、跨用户访问、重复请求、旧版本、连续编辑、draining 领取、迟到写入和澄清输入重建。测试会临时创建 MySQL trigger，拒绝替换账本写入并检查取消、截断和会话版本一同回滚，运行账号需要能创建和删除该测试 trigger。此入口不调用模型。
+
+在隔离环境启动 Flask、Worker、MCP 与真实模型，并使用当前聊天前端构建。将 `CHAT_EDIT_TEST_URL` 指向其 HTTP 入口，在 `chat-frontend/` 运行 `node tests/acceptance/edit-resend.mjs`。该脚本主动断开一次真实 SSE，检查浏览器发送的 `Last-Event-ID`，同时覆盖普通编辑、输入法、双标签页及幂等。历史澄清的完整验收还需检查新 Job 使用独立 checkpoint、展示新方案，并在用户确认前不执行数据加工。
+
+现行数据处理等待和故障接管使用本页的数据处理验收入口。
+
+隔离 cleanup worker 启动后，可设置 `CHAT_EDIT_VERIFY_CLEANUP=1` 重跑普通浏览器验收。脚本会删除本次创建的测试会话。把输出的 Job ID 传给 `python -m tests.e2e.chat.verify_checkpoint_fork --cleanup <job_id> ...`，核对实际 outbox 收敛与 PostgreSQL 父子 thread 清理。
+
 ## Windows 桌面客户端
 
 桌面逻辑测试不启动窗口，也不连接 Flask、MySQL、模型或 WebView2 Runtime：
@@ -499,7 +509,7 @@ runner 通过 pytest 执行白名单内的测试文件，从而继承 `tests/con
 
 ## 迁移链验证
 
-空库升级和 migration graph 检查必须确认唯一 head 为 `x1y2z3a4b5c6`：
+空库升级和 migration graph 检查必须确认唯一 head 为 `a3b4c5d6e7f8`：
 
 ```bash
 python -m alembic heads

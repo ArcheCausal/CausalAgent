@@ -14,7 +14,7 @@ import { useComposerStore } from '../stores/composer.store'
 import { useFilesStore } from '../stores/files.store'
 import { useJobsStore } from '../stores/jobs.store'
 import { useSessionsStore } from '../stores/sessions.store'
-import type { BackendJobStatus, ExecutionPhase, InteractionIdentity, JobRecord, ProcessingOptionAction } from '../types/domain'
+import type { BackendJobStatus, ChatMessage, ExecutionPhase, InteractionIdentity, JobRecord, ProcessingOptionAction } from '../types/domain'
 import Composer from './Composer.vue'
 import MessageTimeline from './MessageTimeline.vue'
 import NetworkBackground from './NetworkBackground.vue'
@@ -39,6 +39,18 @@ const userMenuOpen = ref(false)
 const editingSessionId = ref<string | null>(null)
 const editingTitle = ref('')
 const conversationArea = ref<HTMLElement | null>(null)
+const copyNotice = ref<'messageCopied' | 'messageCopyFailed' | null>(null)
+const editDraft = ref<{
+  sessionId: string
+  messageId: number
+  value: string
+  version: number
+  request: { payload: string; key: string } | null
+  busy: boolean
+  error: string
+  needsRefresh: boolean
+} | null>(null)
+let copyNoticeTimer: number | undefined
 const sessionsHeading = ref<HTMLHeadingElement | null>(null)
 const filesHeading = ref<HTMLHeadingElement | null>(null)
 const confirmationDialog = ref<HTMLElement | null>(null)
@@ -78,6 +90,7 @@ provide(chatScrollFollowKey, scrollFollow)
 watch(
   () => props.route.sessionId,
   (sessionId) => {
+    if (editDraft.value?.sessionId !== sessionId) editDraft.value = null
     if (!sessionId || sessions.currentId === sessionId) return
     void loadSession(sessionId)
   },
@@ -90,7 +103,18 @@ async function jumpToLatest(): Promise<void> {
 }
 
 onMounted(() => scrollFollow.attach(conversationArea.value))
-onBeforeUnmount(() => scrollFollow.detach())
+onBeforeUnmount(() => {
+  scrollFollow.detach()
+  window.clearTimeout(copyNoticeTimer)
+})
+
+function showCopyNotice(success: boolean): void {
+  window.clearTimeout(copyNoticeTimer)
+  copyNotice.value = success ? 'messageCopied' : 'messageCopyFailed'
+  copyNoticeTimer = window.setTimeout(() => {
+    copyNotice.value = null
+  }, 2000)
+}
 
 function report(error: unknown, fallback: string): void {
   if (isApiError(error) && error.status === 401) {
@@ -100,13 +124,17 @@ function report(error: unknown, fallback: string): void {
   emit('error', error, fallback)
 }
 
-async function loadSession(sessionId: string): Promise<void> {
+async function loadSession(sessionId: string, retryIfHistoryChanged = true): Promise<boolean> {
   try {
     const loadGeneration = sessions.loadGeneration + 1
     await sessions.select(sessionId)
-    if (sessions.currentId !== sessionId || sessions.loadGeneration !== loadGeneration) return
+    if (sessions.currentId !== sessionId || sessions.loadGeneration !== loadGeneration) return false
     const active = await api.activeJobs(sessionId)
-    if (sessions.currentId !== sessionId || sessions.loadGeneration !== loadGeneration) return
+    if (sessions.currentId !== sessionId || sessions.loadGeneration !== loadGeneration) return false
+    if (retryIfHistoryChanged && active.jobs?.some((job) => !sessions.messages.some((message) => message.analysisJobId === job.job_id))) {
+      // An edit or send committed between the two reads. Reload before projecting the new Job.
+      return loadSession(sessionId, false)
+    }
     /* 历史与活动摘要是两次读取；两次读取之间结束的 Job 仍需回放终态。 */
     const activeJobIds = new Set((active.jobs ?? []).map((job) => job.job_id))
     const latestPhases = new Map<string, ExecutionPhase>()
@@ -120,13 +148,16 @@ async function loadSession(sessionId: string): Promise<void> {
       .filter(([jobId, phase]) => !activeJobIds.has(jobId) && ['queued', 'running', 'waiting_input'].includes(phase.status))
       .map(([jobId]) => jobId))
     const runtimeJobIds = new Set([...activeJobIds, ...replayJobIds])
+    for (const job of Object.values(jobs.records)) {
+      if (job.sessionId === sessionId && !runtimeJobIds.has(job.jobId)) props.controller.stop(job.jobId)
+    }
     jobs.reconcileSessionJobs(sessionId, [...runtimeJobIds])
     for (const [jobId, phase] of latestPhases) {
       if (runtimeJobIds.has(jobId)) jobs.seedPhase(sessionId, phase, true)
     }
     for (const job of active.jobs ?? []) {
       const record = jobs.observeActive(job)
-      if (record.uiState !== 'waiting_input') void props.controller.subscribe(record.jobId).catch((error: unknown) => report(error, '恢复任务订阅失败。'))
+      if (record.uiState !== 'waiting_input') void subscribeJob(record.jobId, sessionId)
     }
     for (const jobId of replayJobIds) {
       void props.controller.subscribe(jobId).then(async () => {
@@ -134,8 +165,118 @@ async function loadSession(sessionId: string): Promise<void> {
       }).catch((error: unknown) => report(error, '恢复最终任务事件失败。'))
     }
     await jumpToLatest()
+    return true
   } catch (error) {
     report(error, '加载会话失败。')
+    return false
+  }
+}
+
+async function subscribeJob(jobId: string, sessionId: string): Promise<void> {
+  try {
+    await props.controller.subscribe(jobId)
+    const job = jobs.byId(jobId)
+    if (
+      job && ['completed', 'failed', 'canceled', 'waiting_input'].includes(job.uiState)
+      && sessions.currentId === sessionId && props.route.sessionId === sessionId
+      && sessions.conversationVersion !== null && !composer.sending
+      && sessions.messages.some((message) => message.analysisJobId === jobId && message.messageId !== undefined)
+    ) {
+      await sessions.select(sessionId, editDraft.value?.messageId)
+    }
+  } catch (error) {
+    report(error, '任务事件订阅失败。')
+  }
+}
+
+function beginMessageEdit(message: ChatMessage): void {
+  const sessionId = sessions.currentId
+  const version = sessions.conversationVersion
+  if (!sessionId || version === null || !message.editable || message.messageId === undefined || typeof message.text !== 'string' || editDraft.value?.busy) return
+  editDraft.value = {
+    sessionId, messageId: message.messageId, value: message.text, version,
+    request: null, busy: false, error: '', needsRefresh: false,
+  }
+}
+
+function cancelMessageEdit(): void {
+  const draft = editDraft.value
+  if (!draft || draft.busy) return
+  editDraft.value = null
+  if (draft.needsRefresh && sessions.currentId === draft.sessionId) void loadSession(draft.sessionId)
+}
+
+async function refreshEditHistory(): Promise<void> {
+  const draft = editDraft.value
+  if (!draft || draft.busy) return
+  draft.busy = true
+  try {
+    const retained = await sessions.select(draft.sessionId, draft.messageId)
+    if (editDraft.value !== draft) return
+    if (!retained || sessions.conversationVersion === null) {
+      draft.error = text.value.editTargetReplaced
+      return
+    }
+    draft.version = sessions.conversationVersion
+    draft.needsRefresh = false
+    draft.error = ''
+  } catch (error) {
+    draft.error = error instanceof Error ? error.message : text.value.editUnavailable
+  } finally {
+    draft.busy = false
+  }
+}
+
+async function resendMessage(): Promise<void> {
+  const draft = editDraft.value
+  const csrfToken = auth.csrfToken
+  if (!draft || !csrfToken || draft.busy || draft.needsRefresh || !draft.value.trim() || composer.sending) return
+  const edit = {
+    message: draft.value.trim(),
+    conversation_version: draft.version,
+  }
+  draft.busy = true
+  draft.error = ''
+  try {
+    const payload = JSON.stringify(edit)
+    const key = draft.request?.payload === payload ? draft.request.key : createIdempotencyKey()
+    draft.request = { payload, key }
+    const response = await retryIdempotent(() => api.editMessage(draft.sessionId, draft.messageId, csrfToken, key, edit))
+    for (const job of Object.values(jobs.records)) {
+      if (job.sessionId === draft.sessionId && (response.existing || job.jobId !== response.job_id)) {
+        props.controller.stop(job.jobId)
+        delete jobs.records[job.jobId]
+      }
+    }
+    if (response.existing) {
+      if (editDraft.value === draft) editDraft.value = null
+      if (sessions.currentId === draft.sessionId && props.route.sessionId === draft.sessionId) await loadSession(draft.sessionId)
+      return
+    }
+    jobs.startFromResponse(response.job_id, draft.sessionId, response.status, 0)
+    if (editDraft.value === draft) editDraft.value = null
+    if (sessions.currentId === draft.sessionId && props.route.sessionId === draft.sessionId) {
+      const target = sessions.messages.findIndex((message) => message.messageId === draft.messageId)
+      if (target >= 0) {
+        const file = sessions.messages[target]?.fileAttachment
+        sessions.messages.splice(target)
+        sessions.conversationVersion = response.conversation_version
+        sessions.appendUserMessage(edit.message, response.job_id, file, response.message_id, true)
+      }
+      const loaded = await loadSession(draft.sessionId)
+      if (!loaded && props.route.sessionId === draft.sessionId && jobs.byId(response.job_id)) {
+        void subscribeJob(response.job_id, draft.sessionId)
+      }
+    }
+    void sessions.loadList().catch(() => undefined)
+  } catch (error) {
+    draft.error = error instanceof Error ? error.message : text.value.editUnavailable
+    if (isApiError(error)) {
+      draft.needsRefresh = ['conversation_version_conflict', 'message_not_found'].includes(error.code)
+      if (error.status === 401) report(error, text.value.editUnavailable)
+    }
+  } finally {
+    draft.busy = false
   }
 }
 
@@ -162,6 +303,7 @@ async function createNewSession(): Promise<void> {
 }
 
 async function send(): Promise<void> {
+  if (editDraft.value?.busy) return
   const message = composer.draft.trim()
   if (!message || composer.sending) return
   const existing = activeJob.value
@@ -197,7 +339,16 @@ async function send(): Promise<void> {
     }
     const stillInSubmittedSession = sessions.currentId === sessionId
     if (stillInSubmittedSession) {
-      sessions.appendUserMessage(message, response.job_id, fileAttachment)
+      if (response.existing && response.message_id == null) {
+        await sessions.select(sessionId).catch((error: unknown) => report(error, '消息已受理，加载会话失败。'))
+      } else {
+        sessions.appendUserMessage(message, response.job_id, fileAttachment, response.message_id ?? undefined, !resumeJob || undefined)
+        if (resumeJob) {
+          // The history response verifies the source of this answer before exposing its edit action.
+          void sessions.select(sessionId, editDraft.value?.messageId ?? response.message_id ?? undefined).catch(() => undefined)
+        }
+      }
+      if (response.conversation_version != null) sessions.conversationVersion = response.conversation_version
       composer.draft = ''
     }
     composer.setSending(false)
@@ -205,7 +356,7 @@ async function send(): Promise<void> {
       files.clearSelection()
       composer.setSelectedFile(null)
     }
-    void props.controller.subscribe(response.job_id).catch((error: unknown) => report(error, '任务事件订阅失败。'))
+    void subscribeJob(response.job_id, sessionId)
     void sessions.loadList().catch(() => undefined)
   } catch (error) {
     if (identity) {
@@ -238,7 +389,7 @@ async function finishResume(identity: InteractionIdentity, status: BackendJobSta
 async function chooseProcessingOption(action: ProcessingOptionAction): Promise<void> {
   const job = activeJob.value
   const waiting = job?.thinking.waitingInput
-  if (!job || !waiting || !canSubmitInteraction(job, action) || composer.sending || pendingOptionId.value) return
+  if (!job || !waiting || !canSubmitInteraction(job, action) || composer.sending || editDraft.value?.busy || pendingOptionId.value) return
   const { optionId } = action
   const isPlanConfirmation = waiting.interactionType === 'data_processing_plan_confirmation'
   if (isPlanConfirmation && (!waiting.planVersion || !waiting.plan || optionId !== '__confirm_processing_plan__')) {
@@ -253,7 +404,7 @@ async function chooseProcessingOption(action: ProcessingOptionAction): Promise<v
   interactionFailure.value = null
   const answer = isPlanConfirmation
     ? { action: 'confirm', plan_version: waiting.planVersion as string }
-    : JSON.stringify({ option_id: optionId })
+    : { option_id: optionId }
   try {
     const key = createIdempotencyKey()
     const response = await retryIdempotent(
@@ -290,10 +441,14 @@ async function useOtherRequirement(identity: InteractionIdentity): Promise<void>
 
 async function cancel(): Promise<void> {
   const job = activeJob.value
-  if (!job) return
+  if (!job || editDraft.value?.busy) return
   try {
     await props.controller.cancel(job.jobId)
     await sessions.loadList().catch(() => undefined)
+    if (sessions.currentId === job.sessionId && sessions.conversationVersion !== null) {
+      await sessions.select(job.sessionId, editDraft.value?.messageId)
+      if (editDraft.value) editDraft.value.needsRefresh = true
+    }
   } catch (error) {
     const reconciled = isApiError(error) && error.status === 409 && error.code === 'job_state_conflict'
     if (!reconciled) report(error, '取消任务失败，请稍后重试。')
@@ -506,15 +661,28 @@ function closeSettings(): void {
       <section ref="conversationArea" class="conversation-area" @scroll.passive="scrollFollow.handleScroll()">
         <MessageTimeline
           :messages="sessions.messages"
+          :edits-enabled="sessions.conversationVersion !== null"
+          :editing="editDraft"
           :submitting-option-id="pendingOptionId"
           :active-job="activeJob"
-          :interaction-submitting="composer.sending"
+          :interaction-submitting="composer.sending || Boolean(editDraft?.busy)"
           :interaction-error="interactionError"
+          @copy-result="showCopyNotice"
+          @edit="beginMessageEdit"
+          @edit-input="(value) => { if (editDraft) editDraft.value = value }"
+          @cancel-edit="cancelMessageEdit"
+          @resend="resendMessage"
+          @refresh-edit="refreshEditHistory"
           @choose-processing-option="chooseProcessingOption"
           @use-other-requirement="useOtherRequirement"
         />
       </section>
       <div class="new-chat-stage">
+        <div class="chat-copy-feedback" role="status" aria-atomic="true">
+          <Transition name="chat-copy-notice">
+            <div v-if="copyNotice" class="chat-copy-notice">{{ text[copyNotice] }}</div>
+          </Transition>
+        </div>
         <div class="welcome-panel">
           <h2>{{ text.welcomeTitle }}</h2>
           <p>{{ text.welcomeDescription }}</p>
@@ -524,7 +692,7 @@ function closeSettings(): void {
           :web-search-enabled="composer.webSearchEnabled"
           :selected-file="selectedComposerFile"
           :active-job="activeJob"
-          :sending="composer.sending"
+          :sending="composer.sending || Boolean(editDraft?.busy)"
           @update:draft="composer.setDraft"
           @update:web-search="composer.setWebSearch"
           @send="send"
