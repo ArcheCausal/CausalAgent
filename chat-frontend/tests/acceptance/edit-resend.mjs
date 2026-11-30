@@ -158,7 +158,7 @@ try {
   const stale = await submit(secondTab, secondDraft, 409)
   assert.equal((await stale.json()).code, 'conversation_version_conflict')
   assert.equal(await secondDraft.inputValue(), '另一个标签页中的草稿。')
-  assert.match(await secondTab.locator('.message-edit-form').innerText(), /替换这条消息及之后的对话/)
+  assert.match(await secondTab.locator('.message-edit-form').innerText(), /移出这条消息及之后的对话.*取消该任务/)
   await secondTab.getByRole('button', { name: '刷新并核对历史' }).click()
   await secondDraft.fill('请用一句话解释中介变量。')
   const middleEdit = await json(await submit(secondTab, secondDraft))

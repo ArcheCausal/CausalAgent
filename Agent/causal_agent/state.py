@@ -73,6 +73,7 @@ class CausalAgentState(TypedDict):
     dataset_validation_status: NotRequired[str]
     dataset_validation_report: NotRequired[dict[str, Any]]
     data_processing_run_id: NotRequired[str]
+    clarification_restart: NotRequired[bool]
     data_processing_candidate_id: NotRequired[int]
     data_processing_candidate_revision: NotRequired[int]
     data_processing_retry_count: NotRequired[int]

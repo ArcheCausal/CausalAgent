@@ -730,7 +730,8 @@ def check_database_readiness():
                       table_name = 'analysis_job_inputs'
                       AND column_name IN (
                         'analysis_context_id', 'context_before', 'file_at_submit',
-                        'replaces_message_id', 'conversation_version', 'fork_from', 'replaced_context'
+                        'replaces_message_id', 'conversation_version', 'fork_from', 'replaced_context',
+                        'input_format', 'research_edit_context'
                       )
                     )
                     OR (
@@ -770,6 +771,8 @@ def check_database_readiness():
                 ("analysis_job_inputs", "conversation_version"),
                 ("analysis_job_inputs", "fork_from"),
                 ("analysis_job_inputs", "replaced_context"),
+                ("analysis_job_inputs", "input_format"),
+                ("analysis_job_inputs", "research_edit_context"),
                 ("chat_messages", "replaced_by_job_id"),
                 ("chat_messages", "checkpoint_id"),
                 ("chat_messages", "checkpoint_namespace"),

@@ -9,6 +9,7 @@ import json
 from app.chat.response_storage import project_causal_graph, render_summary_for_display
 from Agent.Report.document import ReportSchemaError, parse_report_document
 from app.chat.execution_phases import assemble_execution_phases
+from app.agent.message_edit_sources import EDIT_INPUT_COLUMNS, EditSources
 from app.agent.persistence_cleanup import enqueue_checkpoint_cleanup_many
 from app.db import record_database_failure
 from app.request_context import (
@@ -26,8 +27,6 @@ import uuid
 
 @chat_bp.post("/sessions/<uuid:session_id>/messages/<int:message_id>/edit-resend")
 def edit_session_message(session_id, message_id):
-    from app.agent.checkpoint_recovery import CheckpointRecoveryUnavailable
-    from app.agent.job_service import ActiveJobConflictError
     from app.agent.message_edit import EditConflict, edit_message
 
     current_user = get_current_session_user()
@@ -38,28 +37,22 @@ def edit_session_message(session_id, message_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify(success=False, code="invalid_edit", error="消息编辑请求无效"), 400
+    if "input_user_file_id" in data:
+        return jsonify(success=False, code="invalid_edit", error="编辑不能更换原文件，请通过普通发送选择新文件"), 400
     try:
         result = edit_message(
             user_id=current_user["id"], session_id=str(session_id), message_id=message_id,
             message=data.get("message"), version=data.get("conversation_version"),
-            checkpoint_id=data.get("checkpoint_id"), reanalyze=data.get("allow_reanalysis", False),
             idempotency_key=request.headers.get("Idempotency-Key"), request_id=get_request_id(),
         )
         bind_request_log_context(session_id=str(session_id), job_id=result["job_id"])
         return jsonify(result), 200 if result["existing"] else 202
     except PermissionError:
         return jsonify(success=False, code="message_not_found", error="会话或消息不存在"), 404
-    except ActiveJobConflictError as exc:
-        return jsonify(
-            success=False, code="active_job_conflict", error="请先取消活动任务，再重新发送",
-            active_job={"job_id": exc.job["job_id"], "status": exc.job["status"]},
-        ), 409
     except EditConflict as exc:
         return jsonify(success=False, code=exc.code, error=str(exc)), 409
     except ValueError as exc:
         return jsonify(success=False, code="invalid_edit", error=str(exc)), 400
-    except CheckpointRecoveryUnavailable:
-        return jsonify(success=False, code="checkpoint_unavailable", error="暂时无法核对追问恢复点"), 503
     except Exception:
         log_request_failure(LOGGER, reason_code="unexpected_error")
         return jsonify(success=False, code="edit_failed", error="重新发送失败"), 500
@@ -237,8 +230,7 @@ def load_session_content():
                 placeholders = ", ".join(["%s"] * len(job_ids))
                 cursor.execute(
                     f"""
-                    SELECT i.input_id, i.job_id, i.sequence, i.input_type, i.chat_message_id,
-                           i.created_at, i.file_at_submit
+                    SELECT {EDIT_INPUT_COLUMNS}
                     FROM analysis_job_inputs i JOIN chat_messages m ON m.id = i.chat_message_id
                     WHERE i.job_id IN ({placeholders}) AND m.replaced_by_job_id IS NULL
                     ORDER BY i.job_id, i.sequence, i.input_id
@@ -259,6 +251,7 @@ def load_session_content():
 
             jobs_by_id = {str(row["job_id"]): row for row in job_rows}
             inputs_by_id = {int(row["input_id"]): row for row in input_rows}
+            edit_sources = EditSources(chat_rows, input_rows, event_rows)
 
             phases_by_message_id = assemble_execution_phases(
                 messages=chat_rows,
@@ -279,6 +272,8 @@ def load_session_content():
                 }
                 if sender == "ai" and row.get("checkpoint_id"):
                     message["checkpoint_id"] = row["checkpoint_id"]
+                if sender == "user":
+                    message["editable"] = edit_sources.resolve(row["id"]) is not None
 
                 if sender == "user" and row.get("analysis_job_input_id") is not None:
                     input_row = inputs_by_id.get(int(row["analysis_job_input_id"]))

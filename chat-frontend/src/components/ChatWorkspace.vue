@@ -45,11 +45,9 @@ const editDraft = ref<{
   messageId: number
   value: string
   version: number
-  checkpointId: string | null
   request: { payload: string; key: string } | null
   busy: boolean
   error: string
-  reanalysisRequired: boolean
   needsRefresh: boolean
 } | null>(null)
 let copyNoticeTimer: number | undefined
@@ -126,13 +124,17 @@ function report(error: unknown, fallback: string): void {
   emit('error', error, fallback)
 }
 
-async function loadSession(sessionId: string): Promise<void> {
+async function loadSession(sessionId: string, retryIfHistoryChanged = true): Promise<boolean> {
   try {
     const loadGeneration = sessions.loadGeneration + 1
     await sessions.select(sessionId)
-    if (sessions.currentId !== sessionId || sessions.loadGeneration !== loadGeneration) return
+    if (sessions.currentId !== sessionId || sessions.loadGeneration !== loadGeneration) return false
     const active = await api.activeJobs(sessionId)
-    if (sessions.currentId !== sessionId || sessions.loadGeneration !== loadGeneration) return
+    if (sessions.currentId !== sessionId || sessions.loadGeneration !== loadGeneration) return false
+    if (retryIfHistoryChanged && active.jobs?.some((job) => !sessions.messages.some((message) => message.analysisJobId === job.job_id))) {
+      // An edit or send committed between the two reads. Reload before projecting the new Job.
+      return loadSession(sessionId, false)
+    }
     /* 历史与活动摘要是两次读取；两次读取之间结束的 Job 仍需回放终态。 */
     const activeJobIds = new Set((active.jobs ?? []).map((job) => job.job_id))
     const latestPhases = new Map<string, ExecutionPhase>()
@@ -163,8 +165,10 @@ async function loadSession(sessionId: string): Promise<void> {
       }).catch((error: unknown) => report(error, '恢复最终任务事件失败。'))
     }
     await jumpToLatest()
+    return true
   } catch (error) {
     report(error, '加载会话失败。')
+    return false
   }
 }
 
@@ -185,19 +189,13 @@ async function subscribeJob(jobId: string, sessionId: string): Promise<void> {
   }
 }
 
-function precedingCheckpoint(messageId: number): string | null {
-  const index = sessions.messages.findIndex((message) => message.messageId === messageId)
-  return sessions.messages.slice(0, index).reverse().find((message) => message.sender === 'ai')?.checkpointId ?? null
-}
-
 function beginMessageEdit(message: ChatMessage): void {
   const sessionId = sessions.currentId
   const version = sessions.conversationVersion
-  if (!sessionId || version === null || message.messageId === undefined || typeof message.text !== 'string' || editDraft.value?.busy) return
+  if (!sessionId || version === null || !message.editable || message.messageId === undefined || typeof message.text !== 'string' || editDraft.value?.busy) return
   editDraft.value = {
     sessionId, messageId: message.messageId, value: message.text, version,
-    checkpointId: precedingCheckpoint(message.messageId), request: null,
-    busy: false, error: '', reanalysisRequired: false, needsRefresh: false,
+    request: null, busy: false, error: '', needsRefresh: false,
   }
 }
 
@@ -220,7 +218,6 @@ async function refreshEditHistory(): Promise<void> {
       return
     }
     draft.version = sessions.conversationVersion
-    draft.checkpointId = precedingCheckpoint(draft.messageId)
     draft.needsRefresh = false
     draft.error = ''
   } catch (error) {
@@ -230,16 +227,13 @@ async function refreshEditHistory(): Promise<void> {
   }
 }
 
-async function resendMessage(reanalyze: boolean): Promise<void> {
+async function resendMessage(): Promise<void> {
   const draft = editDraft.value
   const csrfToken = auth.csrfToken
   if (!draft || !csrfToken || draft.busy || draft.needsRefresh || !draft.value.trim() || composer.sending) return
-  if (draft.reanalysisRequired && !reanalyze) return
   const edit = {
     message: draft.value.trim(),
     conversation_version: draft.version,
-    checkpoint_id: draft.checkpointId,
-    allow_reanalysis: reanalyze,
   }
   draft.busy = true
   draft.error = ''
@@ -248,16 +242,16 @@ async function resendMessage(reanalyze: boolean): Promise<void> {
     const key = draft.request?.payload === payload ? draft.request.key : createIdempotencyKey()
     draft.request = { payload, key }
     const response = await retryIdempotent(() => api.editMessage(draft.sessionId, draft.messageId, csrfToken, key, edit))
+    for (const job of Object.values(jobs.records)) {
+      if (job.sessionId === draft.sessionId && (response.existing || job.jobId !== response.job_id)) {
+        props.controller.stop(job.jobId)
+        delete jobs.records[job.jobId]
+      }
+    }
     if (response.existing) {
       if (editDraft.value === draft) editDraft.value = null
       if (sessions.currentId === draft.sessionId && props.route.sessionId === draft.sessionId) await loadSession(draft.sessionId)
       return
-    }
-    for (const job of Object.values(jobs.records)) {
-      if (job.sessionId === draft.sessionId && job.jobId !== response.job_id) {
-        props.controller.stop(job.jobId)
-        delete jobs.records[job.jobId]
-      }
     }
     jobs.startFromResponse(response.job_id, draft.sessionId, response.status, 0)
     if (editDraft.value === draft) editDraft.value = null
@@ -267,31 +261,18 @@ async function resendMessage(reanalyze: boolean): Promise<void> {
         const file = sessions.messages[target]?.fileAttachment
         sessions.messages.splice(target)
         sessions.conversationVersion = response.conversation_version
-        sessions.appendUserMessage(edit.message, response.job_id, file, response.message_id)
+        sessions.appendUserMessage(edit.message, response.job_id, file, response.message_id, true)
       }
-      try {
-        if (await sessions.select(draft.sessionId)) {
-          for (const message of sessions.messages) {
-            const phase = message.thinkingAfter
-            if (phase?.analysisJobId === response.job_id) jobs.seedPhase(draft.sessionId, phase)
-          }
-        }
-      } catch (error) {
-        report(error, '重新发送已受理，加载会话失败。')
+      const loaded = await loadSession(draft.sessionId)
+      if (!loaded && props.route.sessionId === draft.sessionId && jobs.byId(response.job_id)) {
+        void subscribeJob(response.job_id, draft.sessionId)
       }
-      await jumpToLatest()
-    }
-    if (response.status === 'queued' || response.status === 'running') {
-      void subscribeJob(response.job_id, draft.sessionId)
-    } else if (response.status === 'waiting_input' && sessions.currentId === draft.sessionId) {
-      void loadSession(draft.sessionId)
     }
     void sessions.loadList().catch(() => undefined)
   } catch (error) {
     draft.error = error instanceof Error ? error.message : text.value.editUnavailable
     if (isApiError(error)) {
-      draft.reanalysisRequired = draft.reanalysisRequired || error.code === 'edit_reanalysis_required'
-      draft.needsRefresh = ['conversation_version_conflict', 'edit_checkpoint_conflict', 'message_not_found'].includes(error.code)
+      draft.needsRefresh = ['conversation_version_conflict', 'message_not_found'].includes(error.code)
       if (error.status === 401) report(error, text.value.editUnavailable)
     }
   } finally {
@@ -322,6 +303,7 @@ async function createNewSession(): Promise<void> {
 }
 
 async function send(): Promise<void> {
+  if (editDraft.value?.busy) return
   const message = composer.draft.trim()
   if (!message || composer.sending) return
   const existing = activeJob.value
@@ -360,7 +342,11 @@ async function send(): Promise<void> {
       if (response.existing && response.message_id == null) {
         await sessions.select(sessionId).catch((error: unknown) => report(error, '消息已受理，加载会话失败。'))
       } else {
-        sessions.appendUserMessage(message, response.job_id, fileAttachment, response.message_id ?? undefined)
+        sessions.appendUserMessage(message, response.job_id, fileAttachment, response.message_id ?? undefined, !resumeJob || undefined)
+        if (resumeJob) {
+          // The history response verifies the source of this answer before exposing its edit action.
+          void sessions.select(sessionId, editDraft.value?.messageId ?? response.message_id ?? undefined).catch(() => undefined)
+        }
       }
       if (response.conversation_version != null) sessions.conversationVersion = response.conversation_version
       composer.draft = ''
@@ -403,7 +389,7 @@ async function finishResume(identity: InteractionIdentity, status: BackendJobSta
 async function chooseProcessingOption(action: ProcessingOptionAction): Promise<void> {
   const job = activeJob.value
   const waiting = job?.thinking.waitingInput
-  if (!job || !waiting || !canSubmitInteraction(job, action) || composer.sending || pendingOptionId.value) return
+  if (!job || !waiting || !canSubmitInteraction(job, action) || composer.sending || editDraft.value?.busy || pendingOptionId.value) return
   const { optionId } = action
   const isPlanConfirmation = waiting.interactionType === 'data_processing_plan_confirmation'
   if (isPlanConfirmation && (!waiting.planVersion || !waiting.plan || optionId !== '__confirm_processing_plan__')) {
@@ -418,7 +404,7 @@ async function chooseProcessingOption(action: ProcessingOptionAction): Promise<v
   interactionFailure.value = null
   const answer = isPlanConfirmation
     ? { action: 'confirm', plan_version: waiting.planVersion as string }
-    : JSON.stringify({ option_id: optionId })
+    : { option_id: optionId }
   try {
     const key = createIdempotencyKey()
     const response = await retryIdempotent(
@@ -455,7 +441,7 @@ async function useOtherRequirement(identity: InteractionIdentity): Promise<void>
 
 async function cancel(): Promise<void> {
   const job = activeJob.value
-  if (!job) return
+  if (!job || editDraft.value?.busy) return
   try {
     await props.controller.cancel(job.jobId)
     await sessions.loadList().catch(() => undefined)
@@ -676,11 +662,10 @@ function closeSettings(): void {
         <MessageTimeline
           :messages="sessions.messages"
           :edits-enabled="sessions.conversationVersion !== null"
-          :can-cancel-job="Boolean(activeJob && activeJob.uiState !== 'canceling')"
           :editing="editDraft"
           :submitting-option-id="pendingOptionId"
           :active-job="activeJob"
-          :interaction-submitting="composer.sending"
+          :interaction-submitting="composer.sending || Boolean(editDraft?.busy)"
           :interaction-error="interactionError"
           @copy-result="showCopyNotice"
           @edit="beginMessageEdit"
@@ -688,7 +673,6 @@ function closeSettings(): void {
           @cancel-edit="cancelMessageEdit"
           @resend="resendMessage"
           @refresh-edit="refreshEditHistory"
-          @cancel-job="cancel"
           @choose-processing-option="chooseProcessingOption"
           @use-other-requirement="useOtherRequirement"
         />
@@ -708,7 +692,7 @@ function closeSettings(): void {
           :web-search-enabled="composer.webSearchEnabled"
           :selected-file="selectedComposerFile"
           :active-job="activeJob"
-          :sending="composer.sending"
+          :sending="composer.sending || Boolean(editDraft?.busy)"
           @update:draft="composer.setDraft"
           @update:web-search="composer.setWebSearch"
           @send="send"

@@ -1,4 +1,4 @@
-/* Historical fold interrupt acceptance with the real Flask, Worker, model and MCP. */
+/* Restart a clarified research request with the real Flask, Worker, model and MCP. */
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import { randomUUID } from 'node:crypto'
@@ -53,9 +53,9 @@ try {
   const questionHistory = await waitFor(async () => {
     const history = await load()
     return history.messages[0]?.thinking_after?.status === 'waiting_input' && history.messages[1]?.checkpoint_id && history
-  }, 'Real fold node did not publish an interrupt checkpoint.')
+  }, 'The data processing graph did not publish a clarification.')
   const question = questionHistory.messages[1]
-  console.log('Historical interrupt: original fold question persisted.')
+  console.log('Historical interrupt: original clarification persisted.')
 
   const resumed = page.waitForResponse((item) => item.url().endsWith('/resume'))
   await composer.fill('请用 DirectLiNGAM 对上传的 CSV 执行因果分析并生成报告。目标变量为 pmek，处理变量为 praf。旧回答标记 ORIGINAL_ANSWER_77。')
@@ -64,11 +64,24 @@ try {
   assert.equal(original.job_id, origin)
 
   async function completed(job) {
+    let confirmations = 0
     const history = await waitFor(async () => {
       const history = await load()
+      const confirm = page.getByRole('button', { name: '确认方案并继续', exact: true })
+      if (await confirm.isVisible()) {
+        const sent = page.waitForResponse((item) => item.url().endsWith('/' + job + '/resume'))
+        await confirm.click()
+        assert.equal((await data(await sent)).job_id, job)
+        confirmations += 1
+        return null
+      }
       const input = history.messages.find((message) => message.analysis_job_id === job && message.thinking_after?.status === 'completed')
       return input && history.messages.some((message) => message.sender === 'ai' && message.analysis_job_id === job && message.text?.type === 'report') && history
     }, 'The real Worker did not publish an analysis report for this answer.')
+    assert.ok(confirmations > 0, 'Each Job must ask for its own plan confirmation')
+    const receipts = history.messages.filter((message) => message.analysis_job_id === job
+      && message.sender === 'user' && message.editable === false)
+    assert.ok(receipts.length > 0, 'Plan confirmation receipts must be read only')
     const response = history.messages.find((message) => message.sender === 'ai' && message.analysis_job_id === job && message.text?.type === 'report')
     await page.locator(`[data-message-id="${response.message_id}"]`).waitFor()
     return history
@@ -84,10 +97,9 @@ try {
     const sent = page.waitForResponse((item) => item.url().endsWith('/edit-resend'))
     await editor.press('Enter')
     const result = await data(await sent)
-    assert.equal(result.execution_mode, 'resume_checkpoint')
+    assert.equal(result.execution_mode, 'reanalyze')
     assert.notEqual(result.job_id, origin)
     const history = await completed(result.job_id)
-    assert.equal(history.messages.length, 4)
     assert.equal(history.messages[1].message_id, question.message_id)
     assert.equal(history.messages[1].checkpoint_id, question.checkpoint_id)
     assert.equal(history.messages[2].message_id, result.message_id)

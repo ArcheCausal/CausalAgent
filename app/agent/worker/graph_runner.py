@@ -234,6 +234,7 @@ async def _initial_graph_input(
         },
         "analysis_context": active_context or {},
         "analysis_context_index": build_context_index(index_rows),
+        **({"clarification_restart": True} if input_record.get("research_edit_context") else {}),
     }
 
 

@@ -48,6 +48,7 @@ export const chatMessageSchema = z.object({
   sender: z.enum(['user', 'ai']),
   message_id: z.number().int().positive().optional(),
   checkpoint_id: z.string().optional(),
+  editable: z.boolean().optional(),
   text: z.union([z.string(), structuredMessageSchema]),
   analysis_job_id: z.string().nullable().optional(),
   analysis_job_input_id: z.number().int().positive().nullable().optional(),

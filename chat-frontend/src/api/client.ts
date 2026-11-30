@@ -156,8 +156,6 @@ export const api = {
   editMessage(sessionId: string, messageId: number, csrfToken: string, key: string, edit: {
     message: string
     conversation_version: number
-    checkpoint_id: string | null
-    allow_reanalysis: boolean
   }) {
     return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages/${messageId}/edit-resend`, {
       method: 'POST',

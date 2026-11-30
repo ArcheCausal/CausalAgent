@@ -38,6 +38,7 @@ function toMessage(value: ChatMessageResponse, localId: string): ChatMessage {
     localId,
     messageId: value.message_id,
     checkpointId: value.checkpoint_id,
+    editable: value.editable,
     sender: value.sender,
     text,
     analysisJobId: value.analysis_job_id ?? undefined,
@@ -122,11 +123,12 @@ export const useSessionsStore = defineStore('sessions', {
         throw error
       }
     },
-    appendUserMessage(text: string, jobId: string, fileAttachment?: ChatMessage['fileAttachment'], messageId?: number): void {
+    appendUserMessage(text: string, jobId: string, fileAttachment?: ChatMessage['fileAttachment'], messageId?: number, editable?: boolean): void {
       this.localMessageSequence += 1
       this.messages.push({
         localId: messageId === undefined ? `message-${this.localMessageSequence}` : `saved-${messageId}`,
         messageId,
+        editable,
         sender: 'user',
         text,
         analysisJobId: jobId,

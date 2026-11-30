@@ -385,9 +385,9 @@ async def agent_node(state: CausalAgentState, llm: ChatOpenAI) -> dict:
     has_tool_results = causal_analysis_result.get("success") is True
 
     latest_human_text = _latest_human_text(state)
-    if not has_tool_results and _is_explicit_causal_analysis_request(
-        latest_human_text,
-        _frozen_filename(state),
+    if not has_tool_results and (
+        state.get("clarification_restart")
+        or _is_explicit_causal_analysis_request(latest_human_text, _frozen_filename(state))
     ):
         response_message = AIMessage(content="决策：进入数据处理流程。", name="agent")
         return {

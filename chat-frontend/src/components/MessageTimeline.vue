@@ -16,13 +16,11 @@ import ThinkingTimeline from './ThinkingTimeline.vue'
 const props = defineProps<{
   messages: ChatMessage[]
   editsEnabled?: boolean
-  canCancelJob?: boolean
   editing?: {
     messageId: number
     value: string
     busy: boolean
     error: string
-    reanalysisRequired: boolean
     needsRefresh: boolean
   } | null
   submittingOptionId?: string | null
@@ -35,9 +33,8 @@ const emit = defineEmits<{
   edit: [message: ChatMessage]
   'edit-input': [value: string]
   'cancel-edit': []
-  resend: [reanalyze: boolean]
+  resend: []
   'refresh-edit': []
-  'cancel-job': []
   'choose-processing-option': [action: ProcessingOptionAction]
   'use-other-requirement': [identity: InteractionIdentity]
 }>()
@@ -63,7 +60,7 @@ function editKeydown(event: KeyboardEvent): void {
     emit('cancel-edit')
   } else if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault()
-    if (!props.editing?.busy && !props.editing?.needsRefresh && !props.editing?.reanalysisRequired) emit('resend', false)
+    if (!props.editing?.busy && !props.editing?.needsRefresh) emit('resend')
   }
 }
 
@@ -262,7 +259,7 @@ watch(() => currentInteraction.value?.waiting, () => scrollFollow.keepLatest())
             <strong class="selected-file-name" :title="row.message.fileAttachment.filename">{{ row.message.fileAttachment.filename }}</strong>
           </span>
         </div>
-        <form v-if="editing && editing.messageId === row.message.messageId" class="message-edit-form" @submit.prevent="emit('resend', false)">
+        <form v-if="editing && editing.messageId === row.message.messageId" class="message-edit-form" @submit.prevent="emit('resend')">
           <textarea
             :value="editing.value"
             :aria-label="text.editMessage"
@@ -273,23 +270,19 @@ watch(() => currentInteraction.value?.waiting, () => scrollFollow.keepLatest())
             @compositionend="endComposition"
             @keydown="editKeydown"
           ></textarea>
-          <p v-if="row.index < messages.length - 1 || row.thinking?.finalResult || row.thinking?.waitingInput">
-            {{ text.replaceFollowing }}
-          </p>
-          <p v-if="editing.reanalysisRequired">{{ text.reanalyzeNotice }}</p>
+          <p>{{ text.replaceFollowing }}</p>
           <p v-if="editing.error" class="message-edit-error" role="alert">{{ editing.error }}</p>
           <div class="message-edit-actions">
             <button type="button" class="secondary-button" :disabled="editing.busy" @click="emit('cancel-edit')">{{ text.cancel }}</button>
-            <button v-if="canCancelJob" type="button" class="secondary-button" :disabled="editing.busy" @click="emit('cancel-job')">{{ text.cancelJob }}</button>
             <button v-if="editing.needsRefresh" type="button" class="secondary-button" :disabled="editing.busy" @click="emit('refresh-edit')">{{ text.refreshEditHistory }}</button>
-            <button v-else-if="editing.reanalysisRequired" type="button" class="secondary-button" :disabled="editing.busy || !editing.value.trim()" @click="emit('resend', true)">{{ text.reanalyzeMessage }}</button>
             <button v-else type="submit" class="secondary-button" :disabled="editing.busy || !editing.value.trim()">{{ editing.busy ? text.editSubmitting : text.resendMessage }}</button>
           </div>
         </form>
         <MessageBody
           v-else
           :text="row.message.text"
-          :editable="editsEnabled && row.message.sender === 'user' && typeof row.message.text === 'string' && row.message.messageId !== undefined"
+          :editable="editsEnabled && row.message.sender === 'user' && row.message.editable === true && typeof row.message.text === 'string' && row.message.messageId !== undefined"
+          :edit-read-only="editsEnabled && row.message.sender === 'user' && row.message.editable === false"
           @copy-result="emit('copy-result', $event)"
           @edit="emit('edit', row.message)"
         />

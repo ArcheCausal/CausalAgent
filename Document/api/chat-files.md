@@ -71,9 +71,11 @@ assistant 消息的 `text` 在报告场景下是结构化报告载荷，与 SSE 
 
 ## 编辑并重新发送
 
-请求使用当前登录身份、`X-CSRF-Token` 和 UUID v4 `Idempotency-Key`。提交字段为 `message`、最近一次历史响应的 `conversation_version`、目标之前最近助手消息的 `checkpoint_id`。没有锚点时可以省略该字段或传 `null`。首次接受返回 `202`，同键同参重试返回 `200` 和原有 `job_id`、替换后的 `message_id`、提交后的 `conversation_version`、当前 Job `status` 和 `execution_mode`。当前新建任务返回 `reanalyze`。对旧版已接受请求的幂等重放仍可能返回 `resume_checkpoint`。
+请求使用当前登录身份、`X-CSRF-Token` 和 UUID v4 `Idempotency-Key`，提交 `message` 和最近读取的 `conversation_version`。可编辑的用户消息由历史接口标记 `editable: true`；按钮回执与缺少可信账本、快照或原问题的旧消息标记为只读。编辑沿用原消息冻结的文件，不能同时选择新文件。
 
-旧版本、过期或不匹配的锚点、幂等键参数冲突、活动 Job 和 draining 均返回 `409` 及稳定 `code`。活动任务先通过现有取消接口处理，释放后重新加载历史版本。当前数据处理图的历史补充回答编辑返回 `edit_reanalysis_required`。用户明确选择按保留对话重新分析后，客户端以新的幂等键提交 `allow_reanalysis: true`。业务切换范围见 [Job 与文件生命周期](../architecture/job-file-lifecycle.md)。
+首次受理返回 `202`。同键同参重放返回 `200`，保留原 `job_id`、`message_id`、提交后的 `conversation_version`，并返回该 Job 当前的 `status`。新 Job 的 `execution_mode` 为 `reanalyze`。客户端收到重放响应后以最新历史和活动 Job 为准。
+
+编辑按消息位置切换当前历史。服务端在同一事务取消活动任务，并写入新消息和新 Job。已完成任务的状态与报告保留，被替换的内容不出现在当前历史里。旧会话版本、幂等键参数冲突、只读消息及冻结文件不可用均返回 `409` 和稳定的 `code`。版本冲突时客户端保留草稿，刷新后可重新核对。历史澄清答复提交后以新 Job 重新准备数据；回答当前问题、用文字修改当前待确认方案则使用原 Job 的 `/resume`。业务切换范围见 [Job 与文件生命周期](../architecture/job-file-lifecycle.md)。
 
 ## 文件接口
 

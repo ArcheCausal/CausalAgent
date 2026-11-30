@@ -544,6 +544,11 @@
   justify-content: flex-end;
 }
 
+.message-read-only {
+  font-size: 0.75rem;
+  opacity: 0.75;
+}
+
 .message-copy-button {
   display: grid;
   width: 32px;

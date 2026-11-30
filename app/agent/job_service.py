@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import mysql.connector
 from mysql.connector import errorcode
 
+from app.agent.message_edit_sources import is_control_answer
 from app.chat.services import (
     save_assistant_for_job_in_transaction,
     save_user_input_for_job_in_transaction,
@@ -491,8 +492,8 @@ def insert_queued_job(
         INSERT INTO analysis_job_inputs (
             job_id, sequence, input_type, input_text,
             idempotency_key, request_fingerprint, analysis_context_id,
-            context_before, file_at_submit, fork_from, question_id
-        ) VALUES (%s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            context_before, file_at_submit, fork_from, question_id, input_format
+        ) VALUES (%s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'text')
         """,
         (
             job_id,
@@ -1322,6 +1323,9 @@ def claim_next_job(worker_id: str, stale_after_seconds: int | None = None) -> di
     connection = get_write_connection()
     try:
         cursor = connection.cursor(dictionary=True)
+        # The draining check must see the same committed handoff as the queued candidate,
+        # even if stale recovery has already performed a consistent read in this transaction.
+        cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         connection.start_transaction()
         _reap_stale_draining(
             cursor,
@@ -1330,10 +1334,14 @@ def claim_next_job(worker_id: str, stale_after_seconds: int | None = None) -> di
         _finalize_exhausted_job(cursor, stale_after)
         cursor.execute(
             f"""
-            SELECT *
-            FROM analysis_jobs
+            SELECT candidate.*
+            FROM analysis_jobs AS candidate
             WHERE (
-                status = 'queued'
+                (status = 'queued' AND NOT EXISTS (
+                    SELECT 1 FROM analysis_jobs AS prior
+                    WHERE prior.user_id = candidate.user_id AND prior.session_id = candidate.session_id
+                      AND prior.status = 'canceled' AND prior.execution_state = 'draining'
+                ))
                 OR (
                     status = 'running'
                     AND execution_state = 'leased'
@@ -1427,6 +1435,8 @@ def _decode_input_record(row: dict[str, Any]) -> dict[str, Any]:
         "stored_text": stored,
         "question_id": row.get("question_id"),
         "fork_from": _json_loads(row.get("fork_from")),
+        **({"research_edit_context": _json_loads(row["research_edit_context"])}
+           if row.get("research_edit_context") else {}),
         "chat_message_id": (
             int(row["chat_message_id"])
             if row.get("chat_message_id") is not None
@@ -1442,7 +1452,7 @@ def _get_input_record(job_id: str, *, sequence: int | None = None) -> dict[str, 
         if sequence is None:
             cursor.execute(
                 """
-                SELECT input_type, input_text, chat_message_id, question_id, fork_from
+                SELECT input_type, input_text, chat_message_id, question_id, fork_from, research_edit_context
                 FROM analysis_job_inputs
                 WHERE job_id = %s
                 ORDER BY sequence DESC
@@ -1453,7 +1463,7 @@ def _get_input_record(job_id: str, *, sequence: int | None = None) -> dict[str, 
         else:
             cursor.execute(
                 """
-                SELECT input_type, input_text, chat_message_id, question_id, fork_from
+                SELECT input_type, input_text, chat_message_id, question_id, fork_from, research_edit_context
                 FROM analysis_job_inputs
                 WHERE job_id = %s AND sequence = %s
                 LIMIT 1
@@ -1877,6 +1887,7 @@ def resume_job(
 ) -> tuple[dict[str, Any], bool]:
     """在 waiting_input Job 上追加恢复输入并重新排队。"""
     normalized_answer, _runtime_answer = _normalize_input_value(answer)
+    input_format = "text" if isinstance(answer, str) and not is_control_answer(answer) else "structured"
     question_id = question_id.strip() if isinstance(question_id, str) else ""
     if not question_id or len(question_id) > 255:
         raise ValueError("question_id 无效")
@@ -1945,8 +1956,9 @@ def resume_job(
                 """
                 INSERT INTO analysis_job_inputs (
                     job_id, sequence, input_type, input_text, question_id,
-                    idempotency_key, request_fingerprint, analysis_context_id, context_before, file_at_submit
-                ) VALUES (%s, %s, 'resume', %s, %s, %s, %s, %s, %s, %s)
+                    idempotency_key, request_fingerprint, analysis_context_id, context_before, file_at_submit,
+                    input_format
+                ) VALUES (%s, %s, 'resume', %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     job_id,
@@ -1958,6 +1970,7 @@ def resume_job(
                     job.get("analysis_context_id"),
                     context_before,
                     _json_dumps(file_at_submit),
+                    input_format,
                 ),
             )
             input_id = int(cursor.lastrowid)
@@ -2004,6 +2017,63 @@ def resume_job(
             raise
 
 
+def cancel_active_job_in_transaction(
+    cursor, job: dict[str, Any], *, idempotency_key: str | None = None,
+    fingerprint: str | None = None,
+) -> None:
+    """Transition a locked Job to canceled inside the caller transaction."""
+    job_id, user_id = job["job_id"], job["user_id"]
+    payload = {"type": "canceled", "message": "任务已取消"}
+    event_key = "terminal:canceled"
+    if job["status"] == "canceled":
+        raise JobStateConflictError("任务已经取消", job)
+    if job["status"] not in ACTIVE_STATUSES:
+        raise JobStateConflictError("任务当前状态不允许取消", job)
+    if job["status"] == "running" and job.get("execution_state") != "leased":
+        raise JobStateConflictError("任务当前没有可取消的执行租约", job)
+    event_id = _insert_event(
+        cursor,
+        job_id=job_id,
+        event_type="canceled",
+        payload=payload,
+        event_key=event_key,
+    )
+    save_assistant_for_job_in_transaction(
+        cursor,
+        job_id=job_id,
+        user_id=user_id,
+        session_id=job["session_id"],
+        ai_response={"type": "text", "summary": payload["message"]},
+        source_event_id=event_id,
+        analysis_job_input_id=_latest_input_id(cursor, job_id),
+    )
+    # CASE 必须读取取消前的 status，因此 status 放在 SET 的末尾。
+    cursor.execute(
+        """
+        UPDATE analysis_jobs
+        SET active_session_key = NULL,
+            current_question_id = NULL, current_waiting_prompt = NULL,
+            current_interaction = NULL, input_wait_expires_at = NULL,
+            cancel_idempotency_key = %s,
+            cancel_request_fingerprint = %s,
+            finished_at = UTC_TIMESTAMP(6),
+            execution_state = CASE
+                WHEN status = 'running' THEN 'draining'
+                ELSE NULL
+            END,
+            worker_id = CASE WHEN status = 'running' THEN worker_id ELSE NULL END,
+            locked_at = CASE WHEN status = 'running' THEN locked_at ELSE NULL END,
+            heartbeat_at = CASE WHEN status = 'running' THEN heartbeat_at ELSE NULL END,
+            status = 'canceled'
+        WHERE job_id = %s
+          AND status IN ('queued', 'running', 'waiting_input')
+        """,
+        (idempotency_key, fingerprint, job_id),
+    )
+    if cursor.rowcount != 1:
+        raise JobStateConflictError("任务状态已被其他请求改变")
+
+
 def cancel_job(
     user_id: int,
     job_id: str,
@@ -2038,53 +2108,9 @@ def cancel_job(
                 if not _payload_matches(existing["payload_json"], payload):
                     raise IdempotencyConflictError("取消事件 payload 不一致")
                 raise JobStateConflictError("任务已经取消", job)
-            if job["status"] == "canceled":
-                raise JobStateConflictError("任务已经取消", job)
-            if job["status"] not in ACTIVE_STATUSES:
-                raise JobStateConflictError("任务当前状态不允许取消", job)
-            if job["status"] == "running" and job.get("execution_state") != "leased":
-                raise JobStateConflictError("任务当前没有可取消的执行租约", job)
-            event_id = _insert_event(
-                cursor,
-                job_id=job_id,
-                event_type="canceled",
-                payload=payload,
-                event_key=event_key,
+            cancel_active_job_in_transaction(
+                cursor, job, idempotency_key=idempotency_key, fingerprint=fingerprint,
             )
-            save_assistant_for_job_in_transaction(
-                cursor,
-                job_id=job_id,
-                user_id=user_id,
-                session_id=job["session_id"],
-                ai_response={"type": "text", "summary": payload["message"]},
-                source_event_id=event_id,
-                analysis_job_input_id=_latest_input_id(cursor, job_id),
-            )
-            # CASE 必须读取取消前的 status，因此 status 放在 SET 的末尾。
-            cursor.execute(
-                """
-                UPDATE analysis_jobs
-                SET active_session_key = NULL,
-                    current_question_id = NULL, current_waiting_prompt = NULL,
-                    current_interaction = NULL, input_wait_expires_at = NULL,
-                    cancel_idempotency_key = %s,
-                    cancel_request_fingerprint = %s,
-                    finished_at = UTC_TIMESTAMP(6),
-                    execution_state = CASE
-                        WHEN status = 'running' THEN 'draining'
-                        ELSE NULL
-                    END,
-                    worker_id = CASE WHEN status = 'running' THEN worker_id ELSE NULL END,
-                    locked_at = CASE WHEN status = 'running' THEN locked_at ELSE NULL END,
-                    heartbeat_at = CASE WHEN status = 'running' THEN heartbeat_at ELSE NULL END,
-                    status = 'canceled'
-                WHERE job_id = %s
-                  AND status IN ('queued', 'running', 'waiting_input')
-                """,
-                (idempotency_key, fingerprint, job_id),
-            )
-            if cursor.rowcount != 1:
-                raise JobStateConflictError("任务状态已被其他请求改变")
             connection.commit()
             refreshed = get_job_for_user(job_id, user_id)
             if not refreshed:

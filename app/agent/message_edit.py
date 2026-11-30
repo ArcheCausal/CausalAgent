@@ -1,12 +1,13 @@
 """Create a new Job from a visible user message and preserve the old suffix for audit."""
 
 from hashlib import sha256
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import mysql.connector
 from mysql.connector import errorcode
 
 from app.agent import job_service as jobs
+from app.agent.message_edit_sources import EDIT_INPUT_COLUMNS, EditSources
 from app.chat.session_title import build_session_title
 from app.db import get_write_connection
 from Database.analysis_contexts import (
@@ -54,16 +55,6 @@ def _result(row, *, existing):
     }
 
 
-def _require_supported_edit(target, *, reanalyze: bool) -> None:
-    # The active graph retired fold. Native data-processing interrupts also
-    # depend on the source Job's child state, input ledger and candidate identity.
-    if target["input_type"] == "resume" and not reanalyze:
-        raise EditConflict(
-            "edit_reanalysis_required",
-            "当前版本无法直接恢复此历史追问，请确认是否按保留历史重新分析",
-        )
-
-
 def _freeze_file(cursor, *, user_id, target):
     original = jobs._json_loads(target["file_at_submit"]) or {}
     user_file_id = original.get("input_user_file_id")
@@ -78,13 +69,13 @@ def _freeze_file(cursor, *, user_id, target):
         or snapshot["input_object_id"] != original["input_object_id"]
         or snapshot["input_file_hash"] != original["input_file_hash"]
     ):
-        raise EditConflict("edit_file_unavailable", "原消息的冻结文件已不可用")
+        raise EditConflict("edit_file_unavailable", "原消息的冻结文件已不可用，请通过普通发送选择新文件")
     return {column: original[column] for column in jobs.FILE_SNAPSHOT_COLUMNS}
 
 
 def edit_message(
     *, user_id: int, session_id: str, message_id: int, message: str,
-    version: int, checkpoint_id: str | None, reanalyze: bool,
+    version: int,
     idempotency_key: str, request_id: str,
 ) -> dict:
     normalized = jobs._validate_input_text(message)
@@ -94,16 +85,8 @@ def edit_message(
         raise ValueError("消息 ID 无效")
     if type(version) is not int or not 0 <= version < 2**64:
         raise ValueError("会话版本无效")
-    if not isinstance(reanalyze, bool):
-        raise ValueError("allow_reanalysis 必须是布尔值")
-    if checkpoint_id is not None:
-        try:
-            if not isinstance(checkpoint_id, str) or str(UUID(checkpoint_id)) != checkpoint_id:
-                raise ValueError
-        except ValueError:
-            raise ValueError("checkpoint_id 无效") from None
     fingerprint = sha256(jobs._json_dumps([
-        "edit", session_id, message_id, normalized, version, checkpoint_id, reanalyze,
+        "edit", session_id, message_id, normalized, version, None, False,
     ]).encode("utf-8")).hexdigest()
     for attempt in range(3):
         with get_write_connection() as connection:
@@ -112,7 +95,7 @@ def edit_message(
                 result = _edit_in_transaction(
                     connection.cursor(dictionary=True), user_id=user_id, session_id=session_id,
                     message_id=message_id, message=normalized, version=version,
-                    checkpoint_id=checkpoint_id, reanalyze=reanalyze, key=key,
+                    key=key,
                     fingerprint=fingerprint, request_id=request_id,
                 )
                 connection.commit()
@@ -130,16 +113,17 @@ def edit_message(
 
 def _edit_in_transaction(
     cursor, *, user_id, session_id, message_id, message, version,
-    checkpoint_id, reanalyze, key, fingerprint, request_id,
+    key, fingerprint, request_id,
 ):
-    activity_query = """
-        SELECT job_id, status, execution_state FROM analysis_jobs
-        WHERE user_id = %s AND session_id = %s
-          AND (status IN ('queued','running','waiting_input') OR execution_state = 'draining')
-        ORDER BY id LIMIT 1
-    """
-    cursor.execute(activity_query + " FOR UPDATE", (user_id, session_id))
-    cursor.fetchone()
+    cursor.execute(
+        """
+        SELECT * FROM analysis_jobs
+        WHERE active_session_key = %s AND user_id = %s AND session_id = %s
+        FOR UPDATE
+        """,
+        (f"{user_id}:{session_id}", user_id, session_id),
+    )
+    active = cursor.fetchone()
     cursor.execute(
         "SELECT conversation_version, title FROM sessions WHERE user_id = %s AND id = %s FOR UPDATE",
         (user_id, session_id),
@@ -151,20 +135,12 @@ def _edit_in_transaction(
         return replay
     if session["conversation_version"] != version:
         raise EditConflict("conversation_version_conflict", "会话已更新，请刷新后核对修改")
-    cursor.execute(activity_query, (user_id, session_id))
-    activity = cursor.fetchone()
-    if activity:
-        if activity["execution_state"] == "draining":
-            raise EditConflict("job_draining", "任务正在释放执行占用，请稍后重试")
-        raise jobs.ActiveJobConflictError(activity)
     cursor.execute(
         """
-        SELECT m.content, i.input_type, i.context_before, i.file_at_submit, j.web_search_enabled
+        SELECT m.content, j.job_id, j.web_search_enabled
         FROM chat_messages m
         LEFT JOIN analysis_jobs j ON j.job_id = m.analysis_job_id
             AND j.user_id = m.user_id AND j.session_id = m.session_id
-        LEFT JOIN analysis_job_inputs i ON i.input_id = m.analysis_job_input_id
-            AND i.chat_message_id = m.id AND i.job_id = j.job_id
         WHERE m.id = %s AND m.user_id = %s AND m.session_id = %s
           AND m.message_type = 'user' AND m.replaced_by_job_id IS NULL
         """,
@@ -173,47 +149,16 @@ def _edit_in_transaction(
     target = cursor.fetchone()
     if target is None:
         raise PermissionError("消息不存在或无权访问")
-    cursor.execute(
-        """
-        SELECT j.job_id AS analysis_job_id, m.checkpoint_id, m.checkpoint_namespace, m.checkpoint_question_id,
-               e.event_type, e.payload_json,
-               input_message.id AS phase_message_id
-        FROM chat_messages m
-        LEFT JOIN analysis_jobs j ON j.job_id = m.analysis_job_id
-            AND j.user_id = m.user_id AND j.session_id = m.session_id
-        LEFT JOIN analysis_job_events e ON e.id = m.source_event_id AND e.job_id = j.job_id
-        LEFT JOIN analysis_job_inputs i ON i.input_id = m.analysis_job_input_id AND i.job_id = e.job_id
-        LEFT JOIN chat_messages input_message ON input_message.id = i.chat_message_id
-            AND input_message.analysis_job_id = j.job_id AND input_message.analysis_job_input_id = i.input_id
-            AND input_message.user_id = m.user_id AND input_message.session_id = m.session_id
-            AND input_message.message_type = 'user' AND input_message.replaced_by_job_id IS NULL
-        WHERE m.user_id = %s AND m.session_id = %s AND m.id < %s
-          AND m.message_type = 'ai' AND m.replaced_by_job_id IS NULL
-        ORDER BY m.id DESC LIMIT 1
-        """,
-        (user_id, session_id, message_id),
-    )
-    previous_ai = cursor.fetchone()
-    if (previous_ai or {}).get("checkpoint_id") != checkpoint_id:
-        raise EditConflict("edit_checkpoint_conflict", "上一条助手消息的恢复点已变化，请刷新会话")
-    if checkpoint_id and target["input_type"] != "resume" and (
-        not previous_ai["analysis_job_id"]
-        or previous_ai["checkpoint_namespace"] != ""
-        or not previous_ai["phase_message_id"]
-        or previous_ai["event_type"] not in {"final_result", "interrupt"}
-        or (
-            previous_ai["event_type"] == "interrupt"
-            and previous_ai["checkpoint_question_id"]
-            != (jobs._json_loads(previous_ai["payload_json"]) or {}).get("question_id")
-        )
-    ):
-        raise EditConflict("edit_checkpoint_conflict", "上一条助手消息的执行阶段无法验证")
-    _require_supported_edit(target, reanalyze=reanalyze)
-    snapshot = _freeze_file(cursor, user_id=user_id, target=target)
+    source = _load_edit_source(cursor, user_id, session_id, target["job_id"], message_id)
+    if source is None:
+        raise EditConflict("message_read_only", "此消息为只读：来源不是手动发送的文本，或缺少可验证的历史记录")
+    snapshot = _freeze_file(cursor, user_id=user_id, target=source.entry)
 
     job_id = str(uuid4())
     replaced_context = capture_context_version(cursor, user_id=user_id, session_id=session_id)
-    restore_context_version(cursor, user_id=user_id, session_id=session_id, version=target["context_before"])
+    if active:
+        jobs.cancel_active_job_in_transaction(cursor, active)
+    restore_context_version(cursor, user_id=user_id, session_id=session_id, version=source.entry["context_before"])
     context_before = capture_context_version(cursor, user_id=user_id, session_id=session_id)
     context_id = create_or_reuse_context_for_frozen_file(
         cursor, user_id=user_id, session_id=session_id, snapshot=snapshot,
@@ -241,16 +186,45 @@ def _edit_in_transaction(
         analysis_context_id=context_id, context_before=context_before,
         update_initial_title=session["title"] == build_session_title(target["content"]),
     )
-    new_version = version + 1
     cursor.execute(
         """
         UPDATE analysis_job_inputs
-        SET replaces_message_id = %s, conversation_version = %s, replaced_context = %s
+        SET replaces_message_id = %s, replaced_context = %s, research_edit_context = %s
         WHERE input_id = %s
         """,
-        (message_id, new_version, replaced_context, input_id),
+        (message_id, replaced_context, jobs._json_dumps(source.research) if source.research else None, input_id),
     )
+    cursor.execute("SELECT conversation_version FROM analysis_job_inputs WHERE input_id = %s", (input_id,))
     return _result({
         "job_id": job_id, "status": "queued", "chat_message_id": replacement,
-        "conversation_version": new_version, "fork_from": None,
+        "conversation_version": cursor.fetchone()["conversation_version"], "fork_from": None,
     }, existing=False)
+
+
+def _load_edit_source(cursor, user_id, session_id, job_id, message_id):
+    if not job_id:
+        return None
+    cursor.execute(
+        """
+        SELECT id, content, message_type, analysis_job_id, analysis_job_input_id, source_event_id
+        FROM chat_messages
+        WHERE user_id = %s AND session_id = %s AND analysis_job_id = %s
+          AND replaced_by_job_id IS NULL AND id <= %s
+        """,
+        (user_id, session_id, job_id, message_id),
+    )
+    messages = cursor.fetchall()
+    cursor.execute(
+        f"""
+        SELECT {EDIT_INPUT_COLUMNS} FROM analysis_job_inputs i
+        WHERE i.job_id = %s AND i.chat_message_id <= %s
+        """,
+        (job_id, message_id),
+    )
+    inputs = cursor.fetchall()
+    cursor.execute(
+        "SELECT id, job_id, event_type, payload_json FROM analysis_job_events "
+        "WHERE job_id = %s AND event_type = 'interrupt'",
+        (job_id,),
+    )
+    return EditSources(messages, inputs, cursor.fetchall()).resolve(message_id)

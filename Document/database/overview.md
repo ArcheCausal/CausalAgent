@@ -39,6 +39,6 @@ MySQL 是业务状态和队列的权威来源；PostgreSQL 是 checkpoint 的运
 
 业务 schema 的唯一维护入口是 `alembic.ini` 指向的 `Database/migrations`；`Database/database_init.py` 只确保 MySQL 数据库存在并检查连接，不创建业务表。`app/db.py` 的 `check_database_readiness()` 会在 Flask 启动前检查关键表、Job 恢复字段、冻结文件字段、数据处理候选与沙盒生命周期表及其关键字段、用户安全字段、`user`/`admin` 两个角色种子、两张 cleanup outbox 的领取索引和幂等索引。
 
-编辑重发另要求会话版本、消息与 checkpoint 关联、输入账本快照、分析上下文及预处理版本表就绪。运行时 checkpoint 由 PostgreSQL 保存。
+编辑重发另要求会话版本、输入来源、输入账本快照、澄清编辑上下文、分析上下文及预处理版本表就绪。运行时 checkpoint 由 PostgreSQL 按 Job 保存。
 
 数据库代码入口：[`../../app/db.py`](../../app/db.py)、[`../../Database/database_init.py`](../../Database/database_init.py)、[`../../Database/bootstrap.py`](../../Database/bootstrap.py) 和 [`../../Database/migrations/versions`](../../Database/migrations/versions)。

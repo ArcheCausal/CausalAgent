@@ -24,21 +24,28 @@ def inspect_mysql(session_id: str):
             (session_id,),
         )
         session = cursor.fetchone()
-        assert session and session["message_count"] == 4
+        assert session and session["message_count"] >= 4
         cursor.execute(
             """
-            SELECT j.job_id, i.sequence, i.fork_from, i.chat_message_id, m.replaced_by_job_id,
+            SELECT j.job_id, i.sequence, i.fork_from, i.research_edit_context, i.chat_message_id, m.replaced_by_job_id,
                    p.id AS version_id, p.source_file_hash, p.recipe, p.call_id, p.output,
                    p.parent_version_id
             FROM analysis_jobs j JOIN analysis_job_inputs i ON i.job_id = j.job_id
             JOIN chat_messages m ON m.id = i.chat_message_id
-            JOIN analysis_preprocess_versions p ON p.job_id = j.job_id AND p.input_id = i.input_id
-            WHERE j.session_id = %s ORDER BY p.id
+            JOIN analysis_preprocess_versions p ON p.id = (
+                SELECT MAX(version.id) FROM analysis_preprocess_versions version WHERE version.job_id = j.job_id
+            )
+            WHERE j.session_id = %s AND (
+                i.research_edit_context IS NOT NULL OR
+                (i.input_type = 'resume' AND LOCATE('ORIGINAL_ANSWER_77', i.input_text) > 0)
+            ) ORDER BY p.id
             """,
             (session_id,),
         )
         source, branch_a, branch_b = cursor.fetchall()
         assert source["sequence"] == 1 and branch_a["sequence"] == branch_b["sequence"] == 0
+        assert all(row["fork_from"] is None for row in (source, branch_a, branch_b))
+        assert branch_a["research_edit_context"] == branch_b["research_edit_context"]
         assert source["replaced_by_job_id"] == branch_a["job_id"]
         assert branch_a["replaced_by_job_id"] == branch_b["job_id"]
         assert branch_b["replaced_by_job_id"] is None
@@ -92,16 +99,6 @@ async def inspect_postgres(user_id, source, branch_a, branch_b):
             child_values = child.checkpoint["channel_values"]
             child_messages = "\n".join(str(message.content) for message in child_values.get("messages", []))
             assert not any(marker in child_messages for marker in excluded)
-            if row["fork_from"]:
-                fork = json.loads(row["fork_from"])
-                assert fork["source_job_id"] == source["job_id"]
-                anchor = await saver.aget_tuple({
-                    "configurable": {
-                        "thread_id": job_id, "checkpoint_ns": "",
-                        "checkpoint_id": fork["checkpoint_id"],
-                    },
-                })
-                assert anchor and anchor.metadata["job_id"] == job_id
 
 
 def main():
