@@ -17,8 +17,10 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 
 
 class AlembicMigrationGraphTests(unittest.TestCase):
-    def test_heads_has_one_unique_merge_revision(self) -> None:
+    def test_heads_has_one_unique_revision(self) -> None:
         pytest.importorskip("alembic", reason="验证 migration head 需要 Alembic 运行依赖")
+        from alembic.script import ScriptDirectory
+
         result = subprocess.run(
             [sys.executable, "-m", "alembic", "heads"],
             cwd=REPOSITORY_ROOT,
@@ -33,11 +35,6 @@ class AlembicMigrationGraphTests(unittest.TestCase):
         self.assertEqual(len(heads), 1, heads)
         self.assertTrue(heads[0].endswith("(head)"), heads)
         head_revision = heads[0].split()[0]
-        self.assertTrue(
-            any(
-                f'revision: str = "{head_revision}"' in path.read_text(encoding="utf-8")
-                or f"revision: str = '{head_revision}'" in path.read_text(encoding="utf-8")
-                for path in (REPOSITORY_ROOT / "Database" / "migrations" / "versions").glob("*.py")
-            ),
-            head_revision,
-        )
+        scripts = ScriptDirectory(str(REPOSITORY_ROOT / "Database" / "migrations"))
+        self.assertEqual(scripts.get_heads(), [head_revision])
+        self.assertTrue(Path(scripts.get_revision(head_revision).path).is_file(), head_revision)
