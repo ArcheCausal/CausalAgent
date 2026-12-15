@@ -8,6 +8,7 @@ from Agent.deep_agent_tools import (
     AlgorithmRegistry,
     CDFM_SPEC,
     DIRECT_LINGAM_SPEC,
+    MVPC_SPEC,
     PC_SPEC,
     PCMCI_PLUS_SPEC,
     RegistryConflictError,
@@ -72,13 +73,17 @@ def test_registry_unknown_capability_is_not_dynamic_registration() -> None:
 
 def test_default_registry_requires_all_static_bindings() -> None:
     with pytest.raises(UnknownCapabilityError, match="causal.direct_lingam"):
-        build_default_registry({"causal.pc": object()})
+        build_default_registry({
+            "causal.pc": object(),
+            "causal.mvpc": object(),
+        })
 
 
 def test_default_registry_does_not_expose_disabled_olc() -> None:
     registry = build_default_registry(
         {
             "causal.pc": object(),
+            "causal.mvpc": object(),
             "causal.direct_lingam": object(),
             "causal.cdfm": object(),
             "causal.pcmci_plus": object(),
@@ -92,6 +97,7 @@ def test_default_registry_does_not_expose_disabled_olc() -> None:
         CDFM_SPEC,
         DIRECT_LINGAM_SPEC,
         CAUSAL_G_FORMULA_SPEC,
+        MVPC_SPEC,
         PC_SPEC,
         PCMCI_PLUS_SPEC,
     ]

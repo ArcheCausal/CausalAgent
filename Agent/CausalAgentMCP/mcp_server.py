@@ -31,6 +31,7 @@ try:
 
     from Agent.causal.causalachieve import (
         run_direct_lingam_analysis,
+        run_mvpc_analysis,
         run_olc_analysis,
         run_pc_analysis,
     )
@@ -204,6 +205,31 @@ async def causal_pc(
     return await _execute_tool(
         "causal_pc",
         lambda csv_data: run_pc_analysis(csv_data, alpha=alpha, test=test),
+        user_id=user_id,
+        session_id=session_id,
+        job_id=job_id,
+        input_user_file_id=input_user_file_id,
+        input_object_id=input_object_id,
+        request_id=request_id,
+        worker_slot=worker_slot,
+    )
+
+
+@mcp.tool()
+async def causal_mvpc(
+    user_id: int,
+    job_id: str,
+    input_user_file_id: int,
+    input_object_id: int,
+    request_id: str | None = None,
+    session_id: str | None = None,
+    worker_slot: int | None = None,
+    alpha: float = 0.05,
+) -> dict:
+    """使用 MV-PC 对含缺失值的连续数值 CSV 执行因果发现。"""
+    return await _execute_tool(
+        "causal_mvpc",
+        lambda csv_data: run_mvpc_analysis(csv_data, alpha=alpha),
         user_id=user_id,
         session_id=session_id,
         job_id=job_id,

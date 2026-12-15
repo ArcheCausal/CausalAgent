@@ -216,6 +216,7 @@ def _specification_briefs(registry: Any) -> list[dict[str, Any]]:
             "supports_time_series_discovery": spec.supports_discovery_goal("time_series"),
             "requires_numeric_columns": spec.requires_numeric_columns,
             "requires_complete_cases": spec.requires_complete_cases,
+            "requires_missing_values": spec.requires_missing_values,
             "native_missing_handling": spec.native_missing_handling,
             "supports_encoded_categories": spec.supports_encoded_categories,
             "min_rows": spec.min_rows,
