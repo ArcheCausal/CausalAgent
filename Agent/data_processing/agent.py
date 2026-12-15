@@ -857,6 +857,7 @@ def data_processing_system_prompt() -> str:
             "用户明确关注领先、滞后或时间先后关系时，设置 discovery_goal=time_series；单纯指定某个时间范围不代表时序目标。静态目标可省略该字段。后续修订若未改变时序目标，仍须提交 discovery_goal=time_series。同期或滞后的选择会改变处理且用户意图不清楚时，先问一个具体问题。",
             "时序目标必须用 inspect_frozen_time_axis 扫描完整原始时间列，不能根据预览假定无中断。可用该工具分页查找其他片段。根据用户范围提出一段连续等间隔的原始记录，尊重用户选择；没有指定片段时可建议最长片段并说明理由。",
             "时序方案用 time_series_selection 指定原始记录号和采样周期。只允许保留或重命名连续数值测量列，排除时间列和辅助列，不得补行、插值、排序、合并或改写值；连续类型根据真实业务含义声明。variable_semantics 只描述 analysis_columns 内的指标。时序脚本由方案工具生成，不调用 write_processing_script。确认卡会显示实际时间与记录范围，用户确认后直接执行。",
+            "静态目标选择 causal_mvpc 时，prepared.csv 必须保留真实 NaN，不得默认 dropna、fillna 或使用均值/中位数插补；causal_mvpc 只适用于全部为连续数值且至少一列含缺失值的分析列。用户选择插补或删除缺失值时，应改为使用 causal_pc。",
             "当观察单位、时间范围、聚合粒度或变量含义不明确，且该选择会改变研究问题时，使用 ask_data_processing_question 暂停并等待用户答复。不要按某个算法的枚举清洗步骤提问。",
             "脚本必须只读取 /workspace/raw/original.csv，并写入 /workspace/output/prepared.csv。不得访问其他路径、调用网络、安装依赖或尝试访问数据库；原始文件只读。",
             "首次保存研究参数、处理方案和脚本后，用 request_data_processing_plan_confirmation 的 explanation 说明准备执行的内容并请求确认。确认成功后直接执行，不再制定或更新方案。有效版本重复请求确认会返回已确认，可以执行。",

@@ -133,7 +133,7 @@ PC 的 `auto` 和显式 `test` 共用 [`resolve_pc_test()`](../../Agent/pc_test.
 
 `Agent.deep_agent_tools` 包入口只导出错误码、数据模型、算法规格、执行协议、身份函数和 Registry 等轻量契约。MCP 与 Agent 运行时共用这些契约；依赖调度器、算法工具、RAG/Web 工具和测试执行器由调用者从对应子模块显式导入。MCP 导入契约不会加载 LangGraph、LangChain 或 `Agent.deep_agent`；`dependency_planner.py` 仍直接依赖 LangGraph 的 `Command` 并检查算法调用终态。
 
-模型看到的是由本地 `AlgorithmSpec` 生成的 LangChain function tools。当前默认 allowlist 包含 PC、DirectLiNGAM、CDFM、PCMCI+、后门 OLS 和 g-formula；OLC 的 Spec、Adapter、runner 和算法代码仍保留，但不进入 worker Registry、MCP runner registry 或旧兼容 MCP 工具面。运行时不会调用远端 `list_tools()` 来动态扩展模型工具。CDFM 工具只公开可选 `threshold`，模型路径、CPU device、标准化和缺失值处理策略由 causal-mcp 固定。
+模型看到的是由本地 `AlgorithmSpec` 生成的 LangChain function tools。当前默认 allowlist 包含 PC、MV-PC、DirectLiNGAM、CDFM、PCMCI+、后门 OLS 和 g-formula；OLC 的 Spec、Adapter、runner 和算法代码仍保留，但不进入 worker Registry、MCP runner registry 或旧兼容 MCP 工具面。运行时不会调用远端 `list_tools()` 来动态扩展模型工具。`causal_pc` 保持完整数据要求；`causal_mvpc` 只接受全部为连续数值且至少一列含 NaN 的分析表，并由 runner 原样交给 mv_fisherz 和 MV_Crtn_Fisher_Z，不删除行或插补。CDFM 工具只公开可选 `threshold`，模型路径、CPU device、标准化和缺失值处理策略由 causal-mcp 固定。
 
 绑定经过独立校验的数据集后，分析准备阶段在 `analysis_parameters.data_profile` 保存该数据集的完整画像。`to_deep_agent_input()` 优先校验该字段，只有字段不存在时才读取父 State 顶层 `data_profile`；选中的画像存在但非法时明确失败，不使用其他来源掩盖错误。转换复制全部行列、列顺序、数值列、分类列、缺失、非有限值、空列、常数列和质量问题，不按 `column_profiles.inferred_type` 重新判断存储类型。两处完整画像都不存在时，历史 `column_profiles`、分析参数和 `file_summary` 只恢复可确认的行列事实，数值与分类类型保持未知。数值参与条件来自实际 dtype 和有限值分布，不再由旧 inferred_type 标签决定。文件摘要继续记录文件身份与基础事实。
 
@@ -217,7 +217,7 @@ Gate 严格核验引用、来源、研究身份、终态账本及实际执行配
 
 ## 方法定义、图约束与数据画像
 
-[AlgorithmSpec](../../Agent/deep_agent_tools/algorithm_specs.py) 是方法解释的唯一来源，生成工具描述和执行时的 `MethodDefinition` 快照。当前 PC、DirectLiNGAM 的方法契约版本为 `2.0`，CDFM 为 `2.1`。`AlgorithmResult.method` 保存输入要求、假设、目标图类型、矩阵方向、边含义和边界；`implementation` 分开记录 runner、实际包版本、内嵌实现版本及权重身份，不把三者混作同一个版本。CDFM 本地权重记录实际 SHA256；只有本地 manifest 的文件摘要匹配时才采用其 revision，否则 revision 保持未知。新增可选边字段会改变共享标准图 schema 的 Spec 摘要，Worker 与 causal-mcp 必须使用同一源码一起更新。
+[AlgorithmSpec](../../Agent/deep_agent_tools/algorithm_specs.py) 是方法解释的唯一来源，生成工具描述和执行时的 `MethodDefinition` 快照。当前 PC、DirectLiNGAM 的方法契约版本为 `2.0`，MV-PC 为 `1.0`，CDFM 为 `2.1`。`AlgorithmResult.method` 保存输入要求、假设、目标图类型、矩阵方向、边含义和边界；`implementation` 分开记录 runner、实际包版本、内嵌实现版本及权重身份，不把三者混作同一个版本。CDFM 本地权重记录实际 SHA256；只有本地 manifest 的文件摘要匹配时才采用其 revision，否则 revision 保持未知。新增可选边字段会改变共享标准图 schema 的 Spec 摘要，Worker 与 causal-mcp 必须使用同一源码一起更新。
 
 MCP 成功结果使用同一次解析得到的方法和实现元数据。runner 没有提供有效版本时，`implementation.runner_version` 和 `provenance.algorithm_runner_version` 均保持 `None`；不推断版本，也不把未知值转为空字符串而触发结果契约错误。
 
@@ -226,6 +226,7 @@ MCP 成功结果使用同一次解析得到的方法和实现元数据。runner 
 | 方法 | 图与矩阵 | 解释边界 |
 |---|---|---|
 | PC | `pdag`，causal-learn 端点编码 | 普通有向边是候选方向，无向边尚未识别方向；要求合适的条件独立检验、马尔可夫性、忠实性和因果充分性。本次使用 Fisher-Z 时须说明偏相关与高斯条件独立关系的限制，不能从算法通用性推导本次检验不受分布条件限制 |
+| MV-PC | `pdag`，causal-learn 端点编码 | 只接受全连续数值且有缺失的分析列；保留 NaN，使用 test-wise deletion 与 MV_Crtn_Fisher_Z。修正依赖缺失机制假设，不使 MNAR 自动可识别 |
 | DirectLiNGAM | `dag_target_to_source`，矩阵行是结果、列是原因 | 线性、非高斯、无潜在混杂等假设；边系数不等于置信度或已识别干预效应 |
 | CDFM | `acyclic_directed_mixed_graph`，二值矩阵行指向列，按变量对解码 | 学习得到的结构候选；不能套用 LiNGAM 的线性、非高斯假设，也不能把候选共同原因写成已证实 |
 

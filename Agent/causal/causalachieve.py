@@ -1,12 +1,17 @@
 import numpy as np
 import pandas as pd
 import csv
+import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
 import io
 
-from Agent.deep_agent_tools.algorithm_specs import PC_SPEC, DIRECT_LINGAM_SPEC
+from Agent.deep_agent_tools.algorithm_specs import (
+    DIRECT_LINGAM_SPEC,
+    MVPC_SPEC,
+    PC_SPEC,
+)
 from Agent.pc_test import resolve_pc_test
 
 _CDMIR_AVAILABLE = importlib.util.find_spec("cdmir") is not None
@@ -95,7 +100,7 @@ def _load_pc_dependencies():
     """延迟导入 PC 算法及其独立性检验依赖。"""
     pc_module = importlib.import_module("causallearn.search.ConstraintBased.PC")
     cit_module = importlib.import_module("causallearn.utils.cit")
-    return pc_module.pc, cit_module.fisherz, cit_module.chisq
+    return pc_module.pc, cit_module.fisherz, cit_module.chisq, cit_module.mv_fisherz
 
 
 def _load_endpoint_class():
@@ -399,7 +404,7 @@ def run_pc_analysis(
         if resolution.independence_test is None:
             return {"success": False, "algorithm": "pc", "error_type": "NotApplicable",
                     "message": resolution.selection_reason, "diagnostics": resolution.diagnostics()}
-        pc, fisherz, chisq = _load_pc_dependencies()
+        pc, fisherz, chisq, _mv_fisherz = _load_pc_dependencies()
         indep_test = chisq if resolution.independence_test == "chisq" else fisherz
         if resolution.independence_test == "chisq":
             # 每列按类别确定性编码，仅供离散检验使用，变量名和观测不变。
@@ -444,6 +449,156 @@ def run_pc_analysis(
     except Exception as e:
         error_message = f"执行因果分析时发生错误: {e}"
         return {"success": False, "message": error_message}
+
+
+def _mvpc_seed(csv_data: str) -> int:
+    """从冻结 CSV 内容派生可复现的 MV-PC 随机种子。"""
+    digest = hashlib.sha256(csv_data.encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big")
+
+
+def run_mvpc_analysis(
+    csv_data_string: str,
+    alpha: float = 0.05,
+    semantic_kinds: dict[str, str] | None = None,
+    *,
+    random_seed: int | None = None,
+) -> dict:
+    """对含缺失值的连续数值 CSV 运行 MV-PC 并返回 PDAG。"""
+    try:
+        frame = pd.read_csv(io.StringIO(csv_data_string))
+        if frame.empty or len(frame.columns) < 2:
+            return {
+                "success": False,
+                "algorithm": "mvpc",
+                "error_type": "InputValidationError",
+                "message": "CSV 数据为空或列数少于 2。",
+            }
+        if len(frame) < 2:
+            return {
+                "success": False,
+                "algorithm": "mvpc",
+                "error_type": "InputValidationError",
+                "message": "CSV 至少需要 2 行数据。",
+            }
+
+        invalid_columns = [
+            str(column)
+            for column in frame.columns
+            if pd.api.types.is_bool_dtype(frame[column].dtype)
+            or not pd.api.types.is_numeric_dtype(frame[column].dtype)
+        ]
+        if invalid_columns:
+            return {
+                "success": False,
+                "algorithm": "mvpc",
+                "error_type": "NotApplicable",
+                "message": "MV-PC 仅支持连续数值列：" + "、".join(invalid_columns),
+            }
+
+        resolution = resolve_pc_test(
+            columns=frame.columns.tolist(),
+            semantic_kinds=semantic_kinds,
+            test="fisherz",
+            count_cardinalities={
+                column: int(frame[column].nunique()) for column in frame.columns
+            },
+        )
+        if resolution.independence_test != "fisherz":
+            return {
+                "success": False,
+                "algorithm": "mvpc",
+                "error_type": "NotApplicable",
+                "message": resolution.selection_reason,
+                "diagnostics": resolution.diagnostics(),
+            }
+
+        missing_columns = [
+            str(column) for column in frame.columns if frame[column].isna().any()
+        ]
+        if not missing_columns:
+            return {
+                "success": False,
+                "algorithm": "mvpc",
+                "error_type": "NotApplicable",
+                "message": "MV-PC 要求输入至少包含一个缺失值。",
+            }
+
+        data = frame.to_numpy(dtype=float, na_value=np.nan)
+        if np.isinf(data).any():
+            return {
+                "success": False,
+                "algorithm": "mvpc",
+                "error_type": "InputValidationError",
+                "message": "MV-PC 输入不能包含正无穷或负无穷。",
+            }
+
+        seed = _mvpc_seed(csv_data_string) if random_seed is None else random_seed
+        np.random.seed(seed)
+        pc, _fisherz, _chisq, mv_fisherz = _load_pc_dependencies()
+        node_names = [str(column) for column in frame.columns]
+        cg = pc(
+            data=data,
+            alpha=alpha,
+            indep_test=mv_fisherz,
+            mvpc=True,
+            correction_name="MV_Crtn_Fisher_Z",
+            stable=True,
+            uc_rule=0,
+            uc_priority=2,
+            node_names=node_names,
+            show_progress=False,
+        )
+
+        edges = cg.G.get_graph_edges()
+        return {
+            "success": True,
+            "algorithm": "mvpc",
+            "runner_version": "mvpc-runner-v1",
+            "method": MVPC_SPEC.method_definition().model_dump(mode="json"),
+            "implementation": {
+                "package": "causal-learn",
+                "version": importlib.metadata.version("causal-learn"),
+            },
+            "matrix_convention": MVPC_SPEC.matrix_convention,
+            "message": "MV-PC 因果分析成功完成。",
+            "data": {
+                "nodes": [{"id": name, "label": name} for name in node_names],
+                "edges": _format_edges(edges),
+            },
+            "raw_results": {
+                "edges": [str(edge).strip() for edge in edges],
+                "adjacency_matrix": cg.G.graph.tolist(),
+                "independence_test": "mv_fisherz",
+                "correction_name": "MV_Crtn_Fisher_Z",
+            },
+            "diagnostics": {
+                "n_samples": int(data.shape[0]),
+                "n_features": int(data.shape[1]),
+                "alpha": alpha,
+                "missing_cell_count": int(frame.isna().sum().sum()),
+                "missing_ratio_by_column": {
+                    column: float(frame[column].isna().mean())
+                    for column in frame.columns
+                },
+                "independence_test": "mv_fisherz",
+                "correction_name": "MV_Crtn_Fisher_Z",
+                "random_seed": seed,
+                "random_seed_source": (
+                    "internal_override"
+                    if random_seed is not None
+                    else "frozen_csv_sha256"
+                ),
+            },
+            "analyzed_filename": None,
+        }
+    except Exception as exc:
+        return {
+            "success": False,
+            "algorithm": "mvpc",
+            "error_type": "AlgorithmExecutionError",
+            "message": f"执行 MV-PC 时发生错误: {exc}",
+        }
 
 
 def _format_olc_edges(adjacency_matrix: np.ndarray, coefficient_matrix: np.ndarray,

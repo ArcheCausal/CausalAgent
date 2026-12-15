@@ -71,6 +71,12 @@ class CausalPcInput(ContractModel):
     )
 
 
+class CausalMvpcInput(ContractModel):
+    """MV-PC 缺失值结构发现的模型可调参数。"""
+
+    alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
+
+
 class CausalOlcInput(ContractModel):
     """OLC 的模型可见显著性参数。"""
 
@@ -228,7 +234,8 @@ class AlgorithmSpec(ContractModel):
     data_requirements: tuple[str, ...] = ()
     requires_numeric_columns: bool = False
     requires_complete_cases: bool = False
-    native_missing_handling: Literal["reject", "mask"] = "reject"
+    requires_missing_values: bool = False
+    native_missing_handling: Literal["reject", "mask", "mvpc"] = "reject"
     supports_encoded_categories: bool = False
     min_rows: int = Field(default=2, ge=1)
     min_columns: int = Field(default=2, ge=1)
@@ -287,12 +294,16 @@ class AlgorithmSpec(ContractModel):
             raise ValueError(
                 "a spec that requires complete cases cannot declare native masking"
             )
+        if self.requires_missing_values and self.requires_complete_cases:
+            raise ValueError(
+                "requires_missing_values cannot be combined with requires_complete_cases"
+            )
         return self
 
     def canonical_payload(self) -> dict[str, Any]:
         """返回用于 spec digest 的排序无关、无 Python class repr 的 payload。"""
 
-        return {
+        payload = {
             "analysis_goal": self.analysis_goal,
             "assumptions": list(self.assumptions),
             "availability": self.availability,
@@ -321,6 +332,9 @@ class AlgorithmSpec(ContractModel):
             "method": self.method_definition().model_dump(mode="json"),
             **({"discovery_goal": self.discovery_goal} if self.discovery_goal != "static" else {}),
         }
+        if self.requires_missing_values:
+            payload["requires_missing_values"] = True
+        return payload
 
     @property
     def spec_digest(self) -> str:
@@ -351,6 +365,11 @@ class AlgorithmSpec(ContractModel):
             requirements.append("不允许存在缺失值、空列或非有限值")
         elif self.native_missing_handling == "mask":
             requirements.append("缺失值按原生掩码处理；非有限值仍需显式处理")
+        elif self.native_missing_handling == "mvpc":
+            requirements.append(
+                "连续数值列中至少一列必须包含缺失值；"
+                "缺失值由 MV-PC 原生处理，非有限值仍需显式处理"
+            )
         requirements.append(f"至少 {self.min_rows} 行、{self.min_columns} 列")
         method = self.method_definition()
         return (
@@ -429,12 +448,16 @@ class AlgorithmSpec(ContractModel):
                 )
 
         missing = set(profile.missing_columns) & set(selected)
+        if self.requires_missing_values and not missing:
+            return "not_applicable", "该算法要求输入至少包含一个缺失值"
+
         if missing and (
-            self.requires_complete_cases or self.native_missing_handling == "reject"
+            self.requires_complete_cases
+            or self.native_missing_handling == "reject"
         ):
             return (
                 "not_applicable",
-                "输入含有算法不接受的缺失值：" + "、".join(sorted(missing)),
+                "输入含有算法不能处理的缺失值：" + "、".join(sorted(missing)),
             )
         non_finite = set(profile.non_finite_columns) & set(selected)
         if non_finite:
@@ -501,6 +524,68 @@ PC_SPEC = AlgorithmSpec(
     requires_complete_cases=True,
     native_missing_handling="reject",
     supports_encoded_categories=True,
+    min_rows=2,
+    min_columns=2,
+)
+
+
+MVPC_SPEC = AlgorithmSpec(
+    capability_id="causal.mvpc",
+    version="1.0",
+    graph_semantics="pdag",
+    matrix_convention="causal_learn_endpoints",
+    edge_meanings={
+        "directed": "候选因果方向",
+        "undirected": "方向尚未识别的相邻关系",
+    },
+    limitations=(
+        "仅支持连续数值分析列；分类、二元、有序和混合类型缺失数据不适用",
+        "使用 mv_fisherz、test-wise deletion 和缺失机制修正；修正能力依赖 MV-PC 的缺失假设",
+        "不能消除 MNAR 不可识别问题，也不能证明缺失偏差已被完全校正",
+        "Fisher-Z 基于偏相关与高斯条件独立关系，有限样本和缺失模式会影响结构",
+        "骨架和候选方向不等于效应识别，不直接估计因果效应",
+    ),
+    tool_name="causal_mvpc",
+    public_name="MV-PC 缺失值因果发现",
+    description=(
+        "在连续数值表格数据存在缺失值时，使用 MV-PC 进行条件独立结构发现。"
+        "该方法保留缺失值，通过 mv_fisherz、test-wise deletion 和缺失机制修正，"
+        "学习部分有向图；不会删行、插补或修改输入数据。"
+        "分类、离散或混合类型缺失数据不适用，MNAR 场景仍需单独做敏感性分析。"
+    ),
+    model_input_schema=CausalMvpcInput,
+    requires=frozenset({"tabular_dataset"}),
+    produces=frozenset({"standardized_graph", "diagnostics"}),
+    assumptions=(
+        "全部分析列均为连续数值变量，并至少有一列包含 NaN",
+        "mv_fisherz 及当前缺失机制的统计假设适用于输入数据",
+        "因果马尔可夫性、忠实性和无潜在混杂的因果充分性成立",
+        "变量名、样本顺序和冻结输入身份已经由外层准入固定",
+    ),
+    result_contract=StandardizedGraph,
+    default_timeout_seconds=600,
+    concurrency_key="causal_mvpc",
+    default_concurrency=1,
+    analysis_goal="在存在缺失值的连续数值观测数据中发现条件独立结构和候选因果关系",
+    description_source=(
+        "用途",
+        "连续变量要求",
+        "缺失值处理",
+        "统计假设",
+        "不适用边界",
+    ),
+    data_requirements=(
+        "tabular_dataset",
+        "全部分析列必须是连续数值变量",
+        "至少一列包含缺失值",
+        "不允许空列、常数列或非有限值",
+        "缺失值必须原样保留，不删除行、不插补",
+    ),
+    requires_numeric_columns=True,
+    requires_complete_cases=False,
+    requires_missing_values=True,
+    native_missing_handling="mvpc",
+    supports_encoded_categories=False,
     min_rows=2,
     min_columns=2,
 )
@@ -766,6 +851,7 @@ PCMCI_PLUS_SPEC = AlgorithmSpec(
 
 DEFAULT_ALGORITHM_SPECS: tuple[AlgorithmSpec, ...] = (
     PC_SPEC,
+    MVPC_SPEC,
     DIRECT_LINGAM_SPEC,
     CDFM_SPEC,
     PCMCI_PLUS_SPEC,

@@ -12,11 +12,13 @@ from Agent.deep_agent_tools.algorithm_specs import (
     CausalBackdoorOlsInput,
     CausalCdfmInput,
     CausalGFormulaInput,
+    CausalMvpcInput,
     CausalPcInput,
     CAUSAL_BACKDOOR_OLS_SPEC,
     CAUSAL_G_FORMULA_SPEC,
     CDFM_SPEC,
     DEFAULT_ALGORITHM_SPECS,
+    MVPC_SPEC,
     OLC_SPEC,
     PC_SPEC,
     build_tool_schema_snapshot,
@@ -28,6 +30,7 @@ from Agent.deep_agent_tools.models import StandardizedGraph
 def test_default_specs_only_enable_reviewed_runtime_capabilities() -> None:
     assert [spec.capability_id for spec in DEFAULT_ALGORITHM_SPECS] == [
         "causal.pc",
+        "causal.mvpc",
         "causal.direct_lingam",
         "causal.cdfm",
         "causal.pcmci_plus",
@@ -68,6 +71,23 @@ def test_spec_digest_and_tool_schema_are_stable() -> None:
     assert schema["parameters"]["additionalProperties"] is False
 
 
+def test_mvpc_spec_requires_missing_continuous_data_and_preserves_pc_digest_inputs() -> None:
+    assert MVPC_SPEC.tool_name == "causal_mvpc"
+    assert MVPC_SPEC.requires_missing_values is True
+    assert MVPC_SPEC.requires_complete_cases is False
+    assert MVPC_SPEC.native_missing_handling == "mvpc"
+    assert MVPC_SPEC.requires == frozenset({"tabular_dataset"})
+    assert MVPC_SPEC.produces == frozenset({"standardized_graph", "diagnostics"})
+    assert MVPC_SPEC.model_input_schema is CausalMvpcInput
+    assert MVPC_SPEC.canonical_payload()["requires_missing_values"] is True
+    assert "requires_missing_values" not in PC_SPEC.canonical_payload()
+    schema = MVPC_SPEC.build_tool_schema()
+    assert schema["name"] == "causal_mvpc"
+    assert set(schema["parameters"]["properties"]) >= {"alpha", "public_decision"}
+    with pytest.raises(ValidationError):
+        CausalMvpcInput(alpha=1.0)
+
+
 def test_tool_snapshot_contains_capability_and_spec_identity() -> None:
     snapshot = build_tool_schema_snapshot()
     assert [item["capability_id"] for item in snapshot] == [
@@ -75,6 +95,7 @@ def test_tool_snapshot_contains_capability_and_spec_identity() -> None:
         "causal.cdfm",
         "causal.direct_lingam",
         "causal.g_formula",
+        "causal.mvpc",
         "causal.pc",
         "causal.pcmci_plus",
     ]

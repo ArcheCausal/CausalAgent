@@ -125,7 +125,7 @@ def test_real_graph_serializes_isolated_concurrent_tools_and_retry_requests():
             assert len(observed) == len(flags)
             assert tool_choices == ["auto"] * len(flags)
             baseline = {
-                "causal_pc", "causal_direct_lingam", "causal_cdfm",
+                "causal_pc", "causal_mvpc", "causal_direct_lingam", "causal_cdfm",
                 "rag_evidence_search", "read_file", "edit_file",
                 "FinalAnalysisDecision",
             }

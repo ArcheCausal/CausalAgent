@@ -13,7 +13,13 @@ from Agent.deep_agent.context import AgentRunContext
 from Agent.deep_agent_tools import DataProfile, build_default_registry
 from Agent.deep_agent_tools.algorithm_tools import build_algorithm_tools
 from Agent.deep_agent_tools.adapters import build_default_adapters
-from Agent.deep_agent_tools.adapters import CDFMAdapter, DirectLiNGAMAdapter, OlcAdapter, PcAdapter
+from Agent.deep_agent_tools.adapters import (
+    CDFMAdapter,
+    DirectLiNGAMAdapter,
+    MvpcAdapter,
+    OlcAdapter,
+    PcAdapter,
+)
 from Agent.deep_agent_tools.adapters.base import AdapterInput, RawResultIntegrityError
 from Agent.deep_agent_tools.adapters.normalization import standardize_runner_graph, result_from_runner_payload
 from Agent.deep_agent_tools.algorithm_specs import DEFAULT_ALGORITHM_SPECS
@@ -147,6 +153,38 @@ def test_olc_and_lingam_reject_non_continuous_or_small_inputs_before_executor() 
         )))
     assert [result.status for result in results] == ["not_applicable", "invalid_input"]
     assert executor.calls == []
+
+
+def test_mvpc_adapter_requires_missing_continuous_values_without_changing_input() -> None:
+    csv_data = "x,y\n1,2\n,3\n3,4\n4,5\n5,\n6,7\n"
+    executor = LocalAlgorithmExecutor(csv_data)
+    adapter_input = replace(
+        _input(executor),
+        semantic_kinds={"x": "continuous", "y": "continuous"},
+    )
+    adapter = MvpcAdapter(executor=executor)
+
+    assert adapter.spec.assess_applicability(
+        profile=adapter_input.data_profile, semantic_kinds=adapter_input.semantic_kinds,
+    )[0] == "ready"
+    assert adapter.validate_input(adapter_input) is None
+    assert executor.csv_data == csv_data
+    assert executor.calls == []
+
+    without_missing = LocalAlgorithmExecutor()
+    assert MvpcAdapter(executor=without_missing).spec.assess_applicability(
+        profile=_input(without_missing).data_profile,
+        semantic_kinds=_input(without_missing).semantic_kinds,
+    )[0] == "not_applicable"
+
+    categorical = replace(
+        adapter_input,
+        semantic_kinds={"x": "binary", "y": "continuous"},
+    )
+    assert adapter.validate_input(categorical) == (
+        "not_applicable",
+        SafeErrorCode.ALGORITHM_NOT_APPLICABLE,
+    )
 
 
 def test_cdfm_adapter_preserves_missing_values_without_adapter_imputation() -> None:

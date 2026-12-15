@@ -575,6 +575,12 @@
       "tool_name": "causal_g_formula"
     },
     {
+      "capability_id": "causal.mvpc",
+      "schema_sha256": "9b1b38448a73f5bcafc827c2da07c438b4490c5d686efb61a215a05599af3167",
+      "spec_digest": "5d94ba7af380e03c17615baa77c2e377f680eca57012ddc4c3cd2e1ad509b339",
+      "tool_name": "causal_mvpc"
+    },
+    {
       "capability_id": "causal.pc",
       "schema_sha256": "01aa6309cc891ae147a299ab4a65eaf513891b552bbb079a474bdbc9d8cd5a3a",
       "spec_digest": "1256514113ba013d70666f917ed13a2d05d67bbf3094195ce50f8b785c10aad4",

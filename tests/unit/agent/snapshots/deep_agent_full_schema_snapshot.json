@@ -4416,6 +4416,55 @@
       }
     },
     {
+      "capability_id": "causal.mvpc",
+      "spec_digest": "5d94ba7af380e03c17615baa77c2e377f680eca57012ddc4c3cd2e1ad509b339",
+      "tool": {
+        "name": "causal_mvpc",
+        "description": "在连续数值表格数据存在缺失值时，使用 MV-PC 进行条件独立结构发现。该方法保留缺失值，通过 mv_fisherz、test-wise deletion 和缺失机制修正，学习部分有向图；不会删行、插补或修改输入数据。分类、离散或混合类型缺失数据不适用，MNAR 场景仍需单独做敏感性分析。\n数据要求：全部输入变量必须是数值列；连续数值列中至少一列必须包含缺失值；缺失值由 MV-PC 原生处理，非有限值仍需显式处理；至少 2 行、2 列。\n方法假设：全部分析列均为连续数值变量，并至少有一列包含 NaN；mv_fisherz 及当前缺失机制的统计假设适用于输入数据；因果马尔可夫性、忠实性和无潜在混杂的因果充分性成立；变量名、样本顺序和冻结输入身份已经由外层准入固定。\n目标图：pdag；矩阵约定：causal_learn_endpoints。\n边语义：directed：候选因果方向；undirected：方向尚未识别的相邻关系。\n适用边界：仅支持连续数值分析列；分类、二元、有序和混合类型缺失数据不适用；使用 mv_fisherz、test-wise deletion 和缺失机制修正；修正能力依赖 MV-PC 的缺失假设；不能消除 MNAR 不可识别问题，也不能证明缺失偏差已被完全校正；Fisher-Z 基于偏相关与高斯条件独立关系，有限样本和缺失模式会影响结构；骨架和候选方向不等于效应识别，不直接估计因果效应。所有数据整理工作在分析开始前完成；本工具不会修改输入数据。",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "alpha": {
+              "default": 0.05,
+              "exclusiveMaximum": 1.0,
+              "exclusiveMinimum": 0.0,
+              "title": "Alpha",
+              "type": "number"
+            },
+            "public_decision": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "description": "模型在 Tool Call 中显式生成、可直接展示的简短决策说明。",
+                  "properties": {
+                    "summary": {
+                      "maxLength": 400,
+                      "minLength": 1,
+                      "title": "Summary",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "summary"
+                  ],
+                  "title": "PublicDecision",
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "面向当前用户公开的工具选择依据；应在同一次 Tool Call 中提供。该字段不属于算法科学参数或检索参数。",
+              "title": "Public Decision"
+            }
+          },
+          "title": "CausalMvpcInputToolInput",
+          "type": "object"
+        }
+      }
+    },
+    {
       "capability_id": "causal.pc",
       "spec_digest": "1256514113ba013d70666f917ed13a2d05d67bbf3094195ce50f8b785c10aad4",
       "tool": {

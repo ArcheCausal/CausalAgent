@@ -7,6 +7,7 @@ from .base import AdapterInput, AlgorithmAdapter, BaseAlgorithmAdapter
 from .cdfm import CDFMAdapter
 from .direct_lingam import DirectLiNGAMAdapter
 from .g_formula import GFormulaAdapter
+from .mvpc import MvpcAdapter
 from .olc import OlcAdapter
 from .pc import PcAdapter
 from .pcmci_plus import PcmciPlusAdapter
@@ -20,6 +21,7 @@ def build_default_adapters(*, executor, raw_backend=None) -> dict[str, BaseAlgor
         "causal.olc": OlcAdapter,
         "causal.direct_lingam": DirectLiNGAMAdapter,
         "causal.cdfm": CDFMAdapter,
+        "causal.mvpc": MvpcAdapter,
         "causal.pcmci_plus": PcmciPlusAdapter,
         "causal.backdoor_ols": BackdoorOlsAdapter,
         "causal.g_formula": GFormulaAdapter,
@@ -41,6 +43,7 @@ __all__ = [
     "build_default_adapters",
     "DirectLiNGAMAdapter",
     "GFormulaAdapter",
+    "MvpcAdapter",
     "OlcAdapter",
     "PcAdapter",
     "PcmciPlusAdapter",

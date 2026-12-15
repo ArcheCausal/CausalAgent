@@ -44,6 +44,18 @@ def _pc(
     )
 
 
+def _mvpc(
+    csv_data: str, parameters: Mapping[str, Any], artifacts: Mapping[str, Any]
+) -> dict[str, Any]:
+    from Agent.causal.causalachieve import run_mvpc_analysis
+
+    return run_mvpc_analysis(
+        csv_data,
+        alpha=float(parameters.get("alpha", 0.05)),
+        semantic_kinds=artifacts.get("semantic_kinds"),
+    )
+
+
 def _olc(
     csv_data: str, parameters: Mapping[str, Any], _artifacts: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -224,6 +236,7 @@ class RunnerRegistry:
 def build_default_registry() -> RunnerRegistry:
     runners = {
         "causal.pc": _pc,
+        "causal.mvpc": _mvpc,
         "causal.olc": _olc,
         "causal.direct_lingam": _direct_lingam,
         "causal.cdfm": _cdfm,
